@@ -43,6 +43,19 @@ export interface NoteFragmentsGroup {
   done: NoteFragmentEntry[];
 }
 
+export interface FragmentUsageContext {
+  currentNoteFile?: TFile | null;
+  currentShelf?: string | null;
+}
+
+export interface FragmentUsageSummary {
+  otherTargets: string[];
+  otherShelves: string[];
+  usedIn: string[];
+  backlinks: string[];
+  hasOtherUsage: boolean;
+}
+
 export class FragmentStore {
   private app: App;
   private getSettings: () => PasteboardSettings;
@@ -727,6 +740,68 @@ export class FragmentStore {
     await this.updateMeta(path, {
       targets: frag.meta.targets.filter((t) => t !== targetLink),
     });
+  }
+
+  /**
+   * Remove every target link on `fragmentPath` that resolves to `noteFile`.
+   */
+  async removeTargetsForNote(fragmentPath: string, noteFile: TFile): Promise<void> {
+    const frag = this.fragments.get(fragmentPath);
+    if (!frag) return;
+    const remaining = frag.meta.targets.filter(
+      (rawTarget) => !this.resolveTargetMatchesFile(rawTarget, fragmentPath, noteFile)
+    );
+    await this.updateMeta(fragmentPath, { targets: remaining });
+  }
+
+  /**
+   * Inspect everywhere else a fragment is referenced (other notes, other shelves,
+   * used_in history, and vault-wide Markdown backlinks to the fragment file).
+   */
+  getFragmentUsages(
+    fragment: FragmentRecord,
+    context: FragmentUsageContext = {}
+  ): FragmentUsageSummary {
+    const otherTargets = fragment.meta.targets.filter((rawTarget) => {
+      if (!context.currentNoteFile) return true;
+      return !this.resolveTargetMatchesFile(
+        rawTarget,
+        fragment.path,
+        context.currentNoteFile
+      );
+    });
+
+    const currentShelfKey = context.currentShelf?.trim().toLowerCase() || null;
+    const otherShelves = fragment.meta.shelves.filter((shelf) => {
+      if (!currentShelfKey) return true;
+      return shelf.trim().toLowerCase() !== currentShelfKey;
+    });
+
+    const usedIn = [...fragment.meta.used_in];
+
+    const backlinks: string[] = [];
+    const resolvedLinks = this.app.metadataCache.resolvedLinks;
+    for (const [sourcePath, targets] of Object.entries(resolvedLinks)) {
+      if (sourcePath === fragment.path) continue;
+      if (targets && targets[fragment.path] > 0) {
+        backlinks.push(sourcePath.replace(/\.md$/i, ""));
+      }
+    }
+    backlinks.sort((a, b) => a.localeCompare(b));
+
+    const hasOtherUsage =
+      otherTargets.length > 0 ||
+      otherShelves.length > 0 ||
+      usedIn.length > 0 ||
+      backlinks.length > 0;
+
+    return {
+      otherTargets,
+      otherShelves,
+      usedIn,
+      backlinks,
+      hasOtherUsage,
+    };
   }
 
   async replaceTarget(

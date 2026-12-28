@@ -12,7 +12,7 @@ import type {
   PasteboardSettings,
   ResolvedAnchorInfo,
 } from "../types";
-import type { FragmentStore } from "../store/fragmentStore";
+import type { FragmentStore, FragmentUsageContext } from "../store/fragmentStore";
 import {
   buildCitedInsertion,
   formatRelativeTime,
@@ -23,7 +23,11 @@ import {
   getPreferredMarkdownView,
   jumpToWikilink,
 } from "../utils/anchorNav";
-import { AssignContextModal, EditProvenanceModal } from "./modals";
+import {
+  AssignContextModal,
+  ConfirmDeleteFragmentModal,
+  EditProvenanceModal,
+} from "./modals";
 
 export const CARD_DRAG_MIME = "application/x-pasteboard-card";
 
@@ -33,6 +37,7 @@ export interface FragmentCardCallbacks {
   component: Component;
   getSettings: () => PasteboardSettings;
   getPreferredNoteFile: () => TFile | null;
+  getDeleteContext: () => FragmentUsageContext;
   onAddSavedShelf: (name: string) => Promise<void>;
   onNavigateToShelf: (shelfName: string) => void;
   onReorderDrop?: (draggedPath: string, targetPath: string) => Promise<void>;
@@ -200,6 +205,19 @@ export function renderFragmentCard(
     insertBtn.addEventListener("click", async (e) => {
       e.stopPropagation();
       await insertFragmentIntoActiveNote(fragment, e.shiftKey, cb);
+    });
+
+    const deleteBtn = actions.createEl("button", {
+      cls: "pb-icon-btn pb-delete-btn",
+      attr: {
+        "aria-label": "Delete fragment",
+        title: "Delete fragment (warns if used elsewhere)",
+      },
+    });
+    setIcon(deleteBtn, "trash-2");
+    deleteBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      await requestDeleteFragment(fragment, cb);
     });
 
     const moreBtn = actions.createEl("button", {
@@ -664,13 +682,55 @@ function openCardMenu(
 
   menu.addItem((item) =>
     item
-      .setTitle("Move to trash")
+      .setTitle("Delete fragment")
       .setIcon("trash-2")
-      .onClick(async () => {
-        await cb.store.trashFragment(fragment.path);
-        new Notice("Moved fragment to trash");
-      })
+      .onClick(() => void requestDeleteFragment(fragment, cb))
   );
 
   menu.showAtMouseEvent(event);
+}
+
+async function requestDeleteFragment(
+  fragment: FragmentRecord,
+  cb: FragmentCardCallbacks
+): Promise<void> {
+  const ctx = cb.getDeleteContext();
+  const usages = cb.store.getFragmentUsages(fragment, ctx);
+
+  const performTrash = async () => {
+    await cb.store.trashFragment(fragment.path);
+    new Notice("Moved fragment to trash");
+  };
+
+  if (!usages.hasOtherUsage) {
+    await performTrash();
+    return;
+  }
+
+  let detachLabel: string | undefined;
+  let onDetachOnly: (() => Promise<void>) | undefined;
+
+  if (ctx.currentNoteFile) {
+    const noteFile = ctx.currentNoteFile;
+    detachLabel = `Remove from “${noteFile.basename}” only`;
+    onDetachOnly = async () => {
+      await cb.store.removeTargetsForNote(fragment.path, noteFile);
+      new Notice(`Removed from ${noteFile.basename}`);
+    };
+  } else if (ctx.currentShelf) {
+    const shelfName = ctx.currentShelf;
+    detachLabel = `Remove from “${shelfName}” only`;
+    onDetachOnly = async () => {
+      await cb.store.removeShelf(fragment.path, shelfName);
+      new Notice(`Removed from shelf “${shelfName}”`);
+    };
+  }
+
+  new ConfirmDeleteFragmentModal(cb.app, cb.store, {
+    fragment,
+    usages,
+    detachLabel,
+    onDetachOnly,
+    onConfirmTrash: performTrash,
+  }).open();
 }

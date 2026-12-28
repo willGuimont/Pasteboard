@@ -54,6 +54,7 @@ export class PasteboardView extends ItemView {
   private unsubscribeStore: (() => void) | null = null;
   private highlightTimer: number | null = null;
   private dragDepth = 0;
+  private lastPasteHandledAt = 0;
 
   // Persistent DOM containers so search input doesn't lose focus on re-render
   private rootEl!: HTMLElement;
@@ -89,10 +90,11 @@ export class PasteboardView extends ItemView {
   }
 
   async onOpen(): Promise<void> {
-    this.containerEl.empty();
-    this.rootEl = this.containerEl.createDiv({
+    this.contentEl.empty();
+    this.contentEl.addClass("pb-view-content");
+    this.rootEl = this.contentEl.createDiv({
       cls: "pb-view",
-      attr: { tabindex: "0" },
+      attr: { tabindex: "-1" },
     });
 
     this.headerEl = this.rootEl.createDiv({ cls: "pb-header" });
@@ -318,23 +320,83 @@ export class PasteboardView extends ItemView {
     });
   }
 
+  private isEditableElement(el: EventTarget | null): boolean {
+    if (!(el instanceof HTMLElement)) return false;
+    const tag = el.tagName;
+    return (
+      tag === "TEXTAREA" ||
+      tag === "INPUT" ||
+      tag === "SELECT" ||
+      el.isContentEditable ||
+      Boolean(el.closest(".cm-editor"))
+    );
+  }
+
+  private isPasteTarget(target: EventTarget | null): boolean {
+    if (this.isEditableElement(target)) return false;
+    if (this.isEditableElement(document.activeElement)) return false;
+    if (target instanceof Node && this.containerEl.contains(target)) return true;
+    if (
+      document.activeElement &&
+      this.containerEl.contains(document.activeElement)
+    ) {
+      return true;
+    }
+    return this.app.workspace.getActiveViewOfType(PasteboardView) === this;
+  }
+
   /**
-   * Paste (Cmd+V) and Drag-and-Drop directly onto the Pasteboard sidebar.
+   * Paste (Cmd/Ctrl+V) and Drag-and-Drop directly onto the Pasteboard sidebar.
    */
   private setupPasteAndDropHandlers(): void {
-    this.rootEl.addEventListener("paste", async (e) => {
+    // Clicking non-interactive areas in the pane focuses the pane cleanly
+    this.rootEl.addEventListener("mousedown", (e) => {
       const target = e.target as HTMLElement | null;
       if (
         target &&
-        (target.tagName === "TEXTAREA" ||
-          target.tagName === "INPUT" ||
-          target.isContentEditable)
+        !target.closest("input, textarea, select, button, a, .pb-inline-editor")
+      ) {
+        this.rootEl.focus({ preventScroll: true });
+      }
+    });
+
+    // Listen on document so Cmd/Ctrl+V works even when Electron targets document.body
+    this.registerDomEvent(document, "paste", (e: ClipboardEvent) => {
+      if (!this.isPasteTarget(e.target)) return;
+      if (!e.clipboardData) return;
+
+      const snapshot = this.snapshotDataTransfer(e.clipboardData);
+      if (
+        snapshot.files.length === 0 &&
+        !snapshot.plain.trim() &&
+        !snapshot.html.trim() &&
+        !snapshot.uriList.trim()
       ) {
         return;
       }
-      if (!e.clipboardData) return;
+
+      this.lastPasteHandledAt = Date.now();
       e.preventDefault();
-      await this.ingestDataTransfer(e.clipboardData, "paste");
+      e.stopPropagation();
+      void this.ingestSnapshot(snapshot, "paste");
+    });
+
+    // Fallback for macOS Electron when Edit->Paste doesn't dispatch a DOM paste event on a non-editable pane
+    this.registerDomEvent(document, "keydown", (e: KeyboardEvent) => {
+      const isModV =
+        (e.metaKey || e.ctrlKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "v";
+      if (!isModV) return;
+      if (!this.isPasteTarget(e.target)) return;
+
+      const triggeredAt = Date.now();
+      window.setTimeout(() => {
+        if (this.lastPasteHandledAt >= triggeredAt - 20) return;
+        this.lastPasteHandledAt = Date.now();
+        void this.pasteFromSystemClipboard();
+      }, 50);
     });
 
     this.rootEl.addEventListener("dragenter", (e) => {
@@ -358,23 +420,118 @@ export class PasteboardView extends ItemView {
       }
     });
 
-    this.rootEl.addEventListener("drop", async (e) => {
+    this.rootEl.addEventListener("drop", (e) => {
       this.dragDepth = 0;
       this.rootEl.removeClass("is-drag-over");
       if (!e.dataTransfer) return;
       if (e.dataTransfer.types.includes(CARD_DRAG_MIME)) return;
       e.preventDefault();
-      await this.ingestDataTransfer(e.dataTransfer, "drop");
+      const snapshot = this.snapshotDataTransfer(e.dataTransfer);
+      void this.ingestSnapshot(snapshot, "drop");
     });
   }
 
   /**
-   * Public method for the "Paste clipboard to Pasteboard" button and command.
+   * Synchronously read everything from DataTransfer before any async/await clears it.
+   */
+  private snapshotDataTransfer(dt: DataTransfer): {
+    files: File[];
+    plain: string;
+    html: string;
+    uriList: string;
+  } {
+    const files: File[] = [];
+    if (dt.files && dt.files.length > 0) {
+      for (let i = 0; i < dt.files.length; i++) {
+        files.push(dt.files[i]);
+      }
+    } else if (dt.items && dt.items.length > 0) {
+      for (let i = 0; i < dt.items.length; i++) {
+        const item = dt.items[i];
+        if (item.kind === "file") {
+          const file = item.getAsFile();
+          if (file) files.push(file);
+        }
+      }
+    }
+
+    return {
+      files,
+      plain: dt.getData("text/plain") || "",
+      html: dt.getData("text/html") || "",
+      uriList: dt.getData("text/uri-list") || "",
+    };
+  }
+
+  /**
+   * Public method for the "Paste clipboard to Pasteboard" button, command, and Cmd+V fallback.
    */
   async pasteFromSystemClipboard(): Promise<void> {
     const ctx = this.getCaptureContext();
 
-    // Try modern Clipboard API (handles both images and text!)
+    // 1. On Obsidian desktop, Electron's clipboard API reads images, HTML & text reliably with no permission friction
+    try {
+      const electronMod = (window as unknown as {
+        require?: (id: string) => {
+          clipboard?: {
+            readText: () => string;
+            readHTML: () => string;
+            readImage: () => { isEmpty: () => boolean; toPNG: () => Uint8Array };
+          };
+        };
+      }).require?.("electron");
+
+      const electronClip = electronMod?.clipboard;
+      if (electronClip) {
+        const plain = electronClip.readText() || "";
+        const html = electronClip.readHTML() || "";
+        const img = electronClip.readImage();
+        const hasImage = img && !img.isEmpty();
+        const plainIsEmptyOrUrl =
+          !plain.trim() || /^https?:\/\/\S+$/i.test(plain.trim());
+
+        if (hasImage && plainIsEmptyOrUrl) {
+          const pngBytes = img.toPNG();
+          const arrayBuf = pngBytes.buffer.slice(
+            pngBytes.byteOffset,
+            pngBytes.byteOffset + pngBytes.byteLength
+          );
+          const saved = await this.store.saveExternalFile(
+            arrayBuf as ArrayBuffer,
+            `pasteboard-${Date.now()}.png`
+          );
+          const htmlClip = html ? extractClipFromPayload("", html) : null;
+          const sourceUrl =
+            htmlClip?.sourceUrl ||
+            (/^https?:\/\/\S+$/i.test(plain.trim()) ? plain.trim() : "");
+          await this.store.createFragment({
+            body: `![[${saved.name}]]`,
+            sourceUrl,
+            sourceContext: htmlClip?.sourceContext || "Pasted image",
+            targets: ctx.targets,
+            shelves: ctx.shelves,
+            titleHint: saved.basename,
+          });
+          new Notice(`Saved image to Pasteboard (${ctx.label})`);
+          return;
+        }
+
+        if (plain.trim() || html.trim()) {
+          await this.ingestSnapshot(
+            { files: [], plain, html, uriList: "" },
+            "paste"
+          );
+          return;
+        }
+
+        new Notice("Clipboard is empty.");
+        return;
+      }
+    } catch {
+      // Not on desktop or Electron clipboard unavailable -> fall through to Web Clipboard API
+    }
+
+    // 2. Fallback: Web Clipboard API (mobile / browsers)
     if (navigator.clipboard && typeof navigator.clipboard.read === "function") {
       try {
         const clipItems = await navigator.clipboard.read();
@@ -415,37 +572,38 @@ export class PasteboardView extends ItemView {
         new Notice("Clipboard is empty.");
         return;
       }
-      const extracted = extractClipFromPayload(text);
-      await this.store.createFragment({
-        body: extracted.body,
-        sourceUrl: extracted.sourceUrl,
-        sourceContext: extracted.sourceContext,
-        targets: ctx.targets,
-        shelves: ctx.shelves,
-        titleHint: extracted.titleHint,
-      });
-      new Notice(`Pasted to Pasteboard (${ctx.label})`);
+      await this.ingestSnapshot(
+        { files: [], plain: text, html: "", uriList: "" },
+        "paste"
+      );
     } catch {
-      new Notice("Focus the Pasteboard pane and press Cmd/Ctrl+V to paste.");
+      new Notice("Could not read clipboard.");
     }
   }
 
-  private async ingestDataTransfer(
-    dt: DataTransfer,
+  private async ingestSnapshot(
+    snapshot: {
+      files: File[];
+      plain: string;
+      html: string;
+      uriList: string;
+    },
     origin: "paste" | "drop"
   ): Promise<void> {
     const ctx = this.getCaptureContext();
 
     // 1. Dropped/pasted binary files (images, paintings, PDFs from OS/browser)
-    if (dt.files && dt.files.length > 0) {
+    if (snapshot.files.length > 0) {
       let createdCount = 0;
-      const html = dt.getData("text/html");
-      const htmlClip = html ? extractClipFromPayload("", html) : null;
+      const htmlClip = snapshot.html
+        ? extractClipFromPayload("", snapshot.html)
+        : null;
 
-      for (let i = 0; i < dt.files.length; i++) {
-        const file = dt.files[i];
+      for (let i = 0; i < snapshot.files.length; i++) {
+        const file = snapshot.files[i];
         const buf = await file.arrayBuffer();
-        const fallbackExt = file.type.split("/")[1]?.replace("jpeg", "jpg") || "bin";
+        const fallbackExt =
+          file.type.split("/")[1]?.replace("jpeg", "jpg") || "bin";
         const filename =
           file.name && file.name !== "image.png"
             ? file.name
@@ -479,9 +637,7 @@ export class PasteboardView extends ItemView {
       }
     }
 
-    const plain = dt.getData("text/plain") || "";
-    const html = dt.getData("text/html") || "";
-    const uriList = dt.getData("text/uri-list") || "";
+    const { plain, html, uriList } = snapshot;
 
     // 2. Dragged internal Obsidian file (from File Explorer or tab header)
     const obsidianUri = (uriList || plain).trim();
@@ -784,6 +940,15 @@ export class PasteboardView extends ItemView {
       component: this,
       getSettings: this.getSettings,
       getPreferredNoteFile: () => this.activeNoteFile,
+      getDeleteContext: () => {
+        if (this.mode === "note") {
+          return { currentNoteFile: this.activeNoteFile };
+        }
+        if (this.mode === "shelf") {
+          return { currentShelf: this.selectedShelf || null };
+        }
+        return {};
+      },
       onAddSavedShelf: this.onAddSavedShelf,
       onNavigateToShelf: (shelfName) => {
         this.mode = "shelf";
