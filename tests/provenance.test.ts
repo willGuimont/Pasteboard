@@ -3,6 +3,7 @@ import {
   buildCitedInsertion,
   extractClipFromPayload,
   formatRelativeTime,
+  getTimeBucket,
 } from "../src/utils/provenance";
 
 describe("extractClipFromPayload", () => {
@@ -30,6 +31,18 @@ describe("extractClipFromPayload", () => {
     expect(clip.body).toBe("![Rain, Steam and Speed](https://museum.org/painting.jpg)");
     expect(clip.sourceUrl).toBe("https://museum.org/painting.jpg");
   });
+
+  it("converts rich HTML via htmlToMd while stripping CF_HTML envelope and keeping sourceUrl", () => {
+    const html =
+      "Version:0.9\nSourceURL:https://example.org/review\n<!--StartFragment--><p>A <em>vivid</em> quote</p><!--EndFragment-->";
+    const fakeHtmlToMd = (fragment: string) =>
+      fragment.replace(/<p>|<\/p>/g, "").replace(/<em>(.*?)<\/em>/g, "*$1*");
+
+    const clip = extractClipFromPayload("A vivid quote", html, fakeHtmlToMd);
+    expect(clip.body).toBe("A *vivid* quote");
+    expect(clip.sourceUrl).toBe("https://example.org/review");
+    expect(clip.sourceContext).toBe("example.org");
+  });
 });
 
 describe("buildCitedInsertion & formatRelativeTime", () => {
@@ -55,5 +68,14 @@ describe("buildCitedInsertion & formatRelativeTime", () => {
     expect(formatRelativeTime("2026-12-28T13:45:00", now)).toBe("15m ago");
     expect(formatRelativeTime("2026-12-28T11:00:00", now)).toBe("3h ago");
     expect(formatRelativeTime("2026-12-25T14:00:00", now)).toBe("3d ago");
+  });
+
+  it("buckets timestamps into episodic timeline groups", () => {
+    const now = Date.parse("2026-12-28T14:00:00");
+    expect(getTimeBucket("2026-12-28T09:00:00", now)).toBe("Today");
+    expect(getTimeBucket("2026-12-27T20:00:00", now)).toBe("Yesterday");
+    expect(getTimeBucket("2026-12-23T10:00:00", now)).toBe("This Week");
+    expect(getTimeBucket("2026-12-03T10:00:00", now)).toBe("This Month");
+    expect(getTimeBucket("2026-10-12T10:00:00", now)).toBe("Older");
   });
 });

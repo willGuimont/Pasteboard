@@ -1,9 +1,11 @@
 import {
+  Component,
   ItemView,
   MarkdownView,
   Notice,
   TFile,
   WorkspaceLeaf,
+  htmlToMarkdown,
   setIcon,
 } from "obsidian";
 import type {
@@ -12,7 +14,11 @@ import type {
   PasteboardViewMode,
 } from "../types";
 import type { FragmentStore, NoteFragmentEntry } from "../store/fragmentStore";
-import { extractClipFromPayload } from "../utils/provenance";
+import {
+  TimeBucket,
+  extractClipFromPayload,
+  getTimeBucket,
+} from "../utils/provenance";
 import {
   anchorCurrentEditorBlock,
   buildSelectionSourceLink,
@@ -24,7 +30,12 @@ import {
   FragmentCardCallbacks,
   renderFragmentCard,
 } from "./fragmentCard";
-import { NewShelfModal, NoteSuggestModal } from "./modals";
+import {
+  ConfirmDeleteShelfModal,
+  NewShelfModal,
+  NoteSuggestModal,
+  RenameShelfModal,
+} from "./modals";
 
 export const PASTEBOARD_VIEW_TYPE = "pasteboard-view";
 
@@ -34,10 +45,18 @@ export interface CaptureContext {
   label: string;
 }
 
+export interface ShelfActions {
+  addSavedShelf: (name: string) => Promise<void>;
+  renameSavedShelf: (oldName: string, newName: string) => Promise<void>;
+  deleteSavedShelf: (name: string) => Promise<void>;
+}
+
+type TimelineFilter = "all" | "open" | "done" | "margin" | "images" | "links";
+
 export class PasteboardView extends ItemView {
   private store: FragmentStore;
   private getSettings: () => PasteboardSettings;
-  private onAddSavedShelf: (name: string) => Promise<void>;
+  private shelfActions: ShelfActions;
 
   private mode: PasteboardViewMode = "note";
   private activeNoteFile: TFile | null = null;
@@ -46,11 +65,15 @@ export class PasteboardView extends ItemView {
   private searchQuery = "";
   private showSearch = false;
   private showDone = false;
+  private timelineFilter: TimelineFilter = "all";
+  private collapsedPaths = new Set<string>();
   private editingFragmentPath: string | null = null;
+  private freshBlankFragmentPath: string | null = null;
   private highlightedFragmentPath: string | null = null;
   private activeEditorFilePath: string | null = null;
   private activeEditorLine: number | null = null;
 
+  private renderComponent: Component = new Component();
   private unsubscribeStore: (() => void) | null = null;
   private highlightTimer: number | null = null;
   private dragDepth = 0;
@@ -69,12 +92,12 @@ export class PasteboardView extends ItemView {
     leaf: WorkspaceLeaf,
     store: FragmentStore,
     getSettings: () => PasteboardSettings,
-    onAddSavedShelf: (name: string) => Promise<void>
+    shelfActions: ShelfActions
   ) {
     super(leaf);
     this.store = store;
     this.getSettings = getSettings;
-    this.onAddSavedShelf = onAddSavedShelf;
+    this.shelfActions = shelfActions;
     this.showDone = getSettings().defaultExpandDone;
   }
 
@@ -93,6 +116,7 @@ export class PasteboardView extends ItemView {
   async onOpen(): Promise<void> {
     this.contentEl.empty();
     this.contentEl.addClass("pb-view-content");
+    this.addChild(this.renderComponent);
     this.rootEl = this.contentEl.createDiv({
       cls: "pb-view",
       attr: { tabindex: "-1" },
@@ -187,7 +211,26 @@ export class PasteboardView extends ItemView {
   }
 
   private setEditingFragmentPath(path: string | null): void {
+    const closingPath = this.editingFragmentPath;
     this.editingFragmentPath = path;
+
+    // Auto-clean an accidental brand-new blank card if closed completely empty
+    if (
+      path === null &&
+      closingPath &&
+      closingPath === this.freshBlankFragmentPath
+    ) {
+      this.freshBlankFragmentPath = null;
+      const frag = this.store.getFragment(closingPath);
+      if (frag && !frag.body.trim()) {
+        this.pendingRenderAfterEdit = false;
+        void this.store.trashFragment(closingPath);
+        return;
+      }
+    } else if (path !== this.freshBlankFragmentPath) {
+      this.freshBlankFragmentPath = null;
+    }
+
     if (path === null && this.pendingRenderAfterEdit) {
       this.pendingRenderAfterEdit = false;
       this.render();
@@ -201,7 +244,8 @@ export class PasteboardView extends ItemView {
    */
   async focusAndEditFragment(
     fragmentPath: string,
-    targetNote?: TFile | null
+    targetNote?: TFile | null,
+    isFreshBlank = false
   ): Promise<void> {
     if (targetNote) {
       this.mode = "note";
@@ -209,7 +253,9 @@ export class PasteboardView extends ItemView {
       await this.store.warmNoteLines(targetNote);
     }
     this.pendingRenderAfterEdit = false;
+    this.freshBlankFragmentPath = isFreshBlank ? fragmentPath : null;
     this.editingFragmentPath = fragmentPath;
+    this.collapsedPaths.delete(fragmentPath);
     this.render();
     this.scrollCardIntoView(fragmentPath);
 
@@ -702,7 +748,7 @@ export class PasteboardView extends ItemView {
     const rawText = plain || uriList;
     if (!rawText.trim() && !html.trim()) return;
 
-    const extracted = extractClipFromPayload(rawText, html);
+    const extracted = extractClipFromPayload(rawText, html, htmlToMarkdown);
     if (!extracted.body.trim()) return;
 
     // If dragged directly from an open Obsidian Markdown editor, capture internal source automatically!
@@ -857,12 +903,49 @@ export class PasteboardView extends ItemView {
       setIcon(addShelfBtn, "folder-plus");
       addShelfBtn.addEventListener("click", () => {
         new NewShelfModal(this.app, async (name) => {
-          await this.onAddSavedShelf(name);
+          await this.shelfActions.addSavedShelf(name);
           this.selectedShelf = name;
           this.mode = "shelf";
           this.render();
         }).open();
       });
+
+      if (this.selectedShelf) {
+        const renameShelfBtn = ctxLeft.createEl("button", {
+          cls: "pb-icon-btn",
+          attr: { "aria-label": "Rename shelf", title: "Rename this shelf" },
+        });
+        setIcon(renameShelfBtn, "pencil");
+        renameShelfBtn.addEventListener("click", () => {
+          const oldName = this.selectedShelf;
+          new RenameShelfModal(this.app, oldName, async (newName) => {
+            await this.shelfActions.renameSavedShelf(oldName, newName);
+            this.selectedShelf = newName;
+            this.render();
+          }).open();
+        });
+
+        const deleteShelfBtn = ctxLeft.createEl("button", {
+          cls: "pb-icon-btn pb-delete-btn",
+          attr: { "aria-label": "Delete shelf", title: "Delete this shelf (keeps fragments)" },
+        });
+        setIcon(deleteShelfBtn, "trash-2");
+        deleteShelfBtn.addEventListener("click", () => {
+          const name = this.selectedShelf;
+          const { open, done } = this.store.getFragmentsForShelf(name);
+          new ConfirmDeleteShelfModal(
+            this.app,
+            name,
+            open.length + done.length,
+            async () => {
+              await this.shelfActions.deleteSavedShelf(name);
+              const remaining = this.store.getAllShelves();
+              this.selectedShelf = remaining[0] ?? "";
+              this.render();
+            }
+          ).open();
+        });
+      }
     } else if (this.mode === "inbox") {
       ctxLeft.createSpan({ cls: "pb-context-label", text: "Unassigned fragments" });
     } else {
@@ -906,9 +989,37 @@ export class PasteboardView extends ItemView {
           anchorText: anchored.anchorText,
           anchorOccurrence: anchored.anchorOccurrence,
         });
-        await this.focusAndEditFragment(frag.path, mdView.file);
+        await this.focusAndEditFragment(frag.path, mdView.file, true);
       });
     }
+
+    const addNoteBtn = actions.createEl("button", {
+      cls: "pb-icon-btn",
+      attr: {
+        "aria-label": "Add existing note",
+        title: "Pick an existing note to add to Pasteboard",
+      },
+    });
+    setIcon(addNoteBtn, "file-plus-2");
+    addNoteBtn.addEventListener("click", () => {
+      new NoteSuggestModal(
+        this.app,
+        this.store,
+        "Add note to Pasteboard…",
+        async (file) => {
+          const ctx = this.getCaptureContext();
+          const link = this.store.makeWikilinkToFile(file);
+          await this.store.createFragment({
+            body: link,
+            source: link,
+            targets: ctx.targets,
+            shelves: ctx.shelves,
+            titleHint: file.basename,
+          });
+          new Notice(`Added ${file.basename} to Pasteboard (${ctx.label})`);
+        }
+      ).open();
+    });
 
     const newBtn = actions.createEl("button", {
       cls: "pb-icon-btn",
@@ -922,7 +1033,7 @@ export class PasteboardView extends ItemView {
         targets: ctx.targets,
         shelves: ctx.shelves,
       });
-      await this.focusAndEditFragment(frag.path);
+      await this.focusAndEditFragment(frag.path, null, true);
     });
 
     const pasteBtn = actions.createEl("button", {
@@ -956,7 +1067,30 @@ export class PasteboardView extends ItemView {
     });
   }
 
+  private toggleCardCollapsed(path: string): void {
+    if (this.collapsedPaths.has(path)) {
+      this.collapsedPaths.delete(path);
+    } else {
+      this.collapsedPaths.add(path);
+    }
+    this.renderListOnly();
+  }
+
+  private getQuickAttachCandidate(frag: FragmentRecord): TFile | null {
+    if (this.mode === "note") return null;
+    if (!this.activeNoteFile) return null;
+    if (this.store.isFragmentAttachedToNote(frag, this.activeNoteFile)) {
+      return null;
+    }
+    return this.activeNoteFile;
+  }
+
   private renderListOnly(): void {
+    // Unload previous MarkdownRenderer child components cleanly before rebuilding DOM
+    this.removeChild(this.renderComponent);
+    this.renderComponent = new Component();
+    this.addChild(this.renderComponent);
+
     this.listEl.empty();
 
     const query = this.searchQuery.trim().toLowerCase();
@@ -975,7 +1109,7 @@ export class PasteboardView extends ItemView {
     const baseCallbacks: FragmentCardCallbacks = {
       app: this.app,
       store: this.store,
-      component: this,
+      component: this.renderComponent,
       getSettings: this.getSettings,
       getPreferredNoteFile: () => this.activeNoteFile,
       getDeleteContext: () => {
@@ -987,7 +1121,7 @@ export class PasteboardView extends ItemView {
         }
         return {};
       },
-      onAddSavedShelf: this.onAddSavedShelf,
+      onAddSavedShelf: this.shelfActions.addSavedShelf,
       onNavigateToShelf: (shelfName) => {
         this.mode = "shelf";
         this.selectedShelf = shelfName;
@@ -1025,19 +1159,8 @@ export class PasteboardView extends ItemView {
         baseCallbacks
       );
     } else {
-      // Timeline ("All") mode
-      const all = this.store.getAllFragments().filter(matchesQuery);
-      const open = all.filter((f) => f.meta.status !== "done");
-      const done = all.filter((f) => f.meta.status === "done");
-      this.renderFlatCollection(
-        open,
-        done,
-        "No fragments yet",
-        "Every quote, painting, idea, and margin comment you collect lives as a Markdown file in your Pasteboard folder.",
-        true,
-        baseCallbacks,
-        false
-      );
+      // Episodic Timeline ("All") mode with filter chips & time buckets
+      this.renderTimelineMode(matchesQuery, baseCallbacks);
     }
   }
 
@@ -1093,6 +1216,7 @@ export class PasteboardView extends ItemView {
             fragment: entry.fragment,
             anchor: entry.anchor,
             isEditing: this.editingFragmentPath === entry.fragment.path,
+            isCollapsed: this.collapsedPaths.has(entry.fragment.path),
             isNearby,
             isHighlighted: this.highlightedFragmentPath === entry.fragment.path,
             allowReorder: false,
@@ -1100,6 +1224,7 @@ export class PasteboardView extends ItemView {
             onRequestEdit: (p) => {
               this.setEditingFragmentPath(p);
             },
+            onToggleCollapse: (p) => this.toggleCardCollapsed(p),
           },
           baseCallbacks
         );
@@ -1134,12 +1259,14 @@ export class PasteboardView extends ItemView {
             fragment: entry.fragment,
             anchor: entry.anchor.isBroken ? entry.anchor : undefined,
             isEditing: this.editingFragmentPath === entry.fragment.path,
+            isCollapsed: this.collapsedPaths.has(entry.fragment.path),
             isHighlighted: this.highlightedFragmentPath === entry.fragment.path,
             allowReorder: true,
             showContextBadges: false,
             onRequestEdit: (p) => {
               this.setEditingFragmentPath(p);
             },
+            onToggleCollapse: (p) => this.toggleCardCollapsed(p),
           },
           reorderCb
         );
@@ -1185,12 +1312,15 @@ export class PasteboardView extends ItemView {
           {
             fragment: frag,
             isEditing: this.editingFragmentPath === frag.path,
+            isCollapsed: this.collapsedPaths.has(frag.path),
             isHighlighted: this.highlightedFragmentPath === frag.path,
             allowReorder,
             showContextBadges,
+            quickAttachNote: this.getQuickAttachCandidate(frag),
             onRequestEdit: (p) => {
               this.setEditingFragmentPath(p);
             },
+            onToggleCollapse: (p) => this.toggleCardCollapsed(p),
           },
           reorderCb
         );
@@ -1247,11 +1377,119 @@ export class PasteboardView extends ItemView {
             fragment: entry.fragment,
             anchor: entry.anchor.kind !== "note" ? entry.anchor : undefined,
             isEditing: this.editingFragmentPath === entry.fragment.path,
+            isCollapsed: this.collapsedPaths.has(entry.fragment.path),
             allowReorder: false,
             showContextBadges,
+            quickAttachNote: this.getQuickAttachCandidate(entry.fragment),
             onRequestEdit: (p) => {
               this.setEditingFragmentPath(p);
             },
+            onToggleCollapse: (p) => this.toggleCardCollapsed(p),
+          },
+          baseCallbacks
+        );
+      }
+    }
+  }
+
+  private renderTimelineMode(
+    matchesQuery: (f: FragmentRecord) => boolean,
+    baseCallbacks: FragmentCardCallbacks
+  ): void {
+    const filterRow = this.listEl.createDiv({ cls: "pb-filter-chips" });
+    const filters: Array<{ id: TimelineFilter; label: string }> = [
+      { id: "all", label: "All" },
+      { id: "open", label: "Open" },
+      { id: "done", label: "Done" },
+      { id: "margin", label: "Margin" },
+      { id: "images", label: "Images" },
+      { id: "links", label: "URLs" },
+    ];
+
+    for (const f of filters) {
+      const chip = filterRow.createEl("button", {
+        cls: `pb-filter-chip ${this.timelineFilter === f.id ? "is-active" : ""}`,
+        text: f.label,
+      });
+      chip.addEventListener("click", () => {
+        this.timelineFilter = f.id;
+        this.renderListOnly();
+      });
+    }
+
+    const matchesFilter = (frag: FragmentRecord): boolean => {
+      switch (this.timelineFilter) {
+        case "open":
+          return frag.meta.status !== "done";
+        case "done":
+          return frag.meta.status === "done";
+        case "margin":
+          return frag.meta.targets.some((t) => t.includes("#"));
+        case "images":
+          return /!\[\[[^\]]+\.(?:png|jpe?g|gif|webp|svg|bmp|avif)\]\]|!\[[^\]]*\]\([^)]+\)/i.test(
+            frag.body
+          );
+        case "links":
+          return Boolean(frag.meta.source_url) || /https?:\/\//i.test(frag.body);
+        default:
+          return true;
+      }
+    };
+
+    const items = this.store
+      .getAllFragments()
+      .filter((f) => matchesQuery(f) && matchesFilter(f));
+
+    if (items.length === 0) {
+      this.renderEmptyState(
+        this.timelineFilter === "all"
+          ? "No fragments yet"
+          : `No matching ${this.timelineFilter} fragments`,
+        "Every quote, painting, idea, and margin comment you collect lives as a Markdown file in your Pasteboard folder."
+      );
+      return;
+    }
+
+    const bucketOrder: TimeBucket[] = [
+      "Today",
+      "Yesterday",
+      "This Week",
+      "This Month",
+      "Older",
+    ];
+    const grouped = new Map<TimeBucket, FragmentRecord[]>();
+    const now = Date.now();
+    for (const frag of items) {
+      const bucket = getTimeBucket(frag.meta.created, now);
+      const list = grouped.get(bucket) ?? [];
+      list.push(frag);
+      grouped.set(bucket, list);
+    }
+
+    for (const bucket of bucketOrder) {
+      const group = grouped.get(bucket);
+      if (!group || group.length === 0) continue;
+
+      const sec = this.listEl.createDiv({ cls: "pb-section pb-timeline-group" });
+      const title = sec.createDiv({ cls: "pb-section-header" });
+      title.createSpan({ text: bucket });
+      title.createSpan({ cls: "pb-section-count", text: String(group.length) });
+
+      for (const frag of group) {
+        renderFragmentCard(
+          sec,
+          {
+            fragment: frag,
+            isEditing: this.editingFragmentPath === frag.path,
+            isCollapsed: this.collapsedPaths.has(frag.path),
+            isHighlighted: this.highlightedFragmentPath === frag.path,
+            allowReorder: false,
+            showContextBadges: true,
+            quickAttachNote: this.getQuickAttachCandidate(frag),
+            onRequestEdit: (p) => {
+              this.setEditingFragmentPath(p);
+            },
+            onToggleCollapse: (p) => this.toggleCardCollapsed(p),
           },
           baseCallbacks
         );

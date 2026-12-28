@@ -47,11 +47,15 @@ export interface FragmentCardOptions {
   fragment: FragmentRecord;
   anchor?: ResolvedAnchorInfo;
   isEditing: boolean;
+  isCollapsed?: boolean;
   isNearby?: boolean;
   isHighlighted?: boolean;
   allowReorder?: boolean;
   showContextBadges?: boolean;
+  /** When set, shows a 1-click button to attach this card to the given active note */
+  quickAttachNote?: TFile | null;
   onRequestEdit: (path: string | null) => void;
+  onToggleCollapse?: (path: string) => void;
 }
 
 /**
@@ -64,12 +68,14 @@ export function renderFragmentCard(
 ): HTMLElement {
   const { fragment, anchor } = opts;
   const isDone = fragment.meta.status === "done";
+  const isCollapsed = Boolean(opts.isCollapsed && !opts.isEditing);
 
   const card = container.createDiv({
     cls: [
       "pb-card",
       isDone ? "is-done" : "",
       opts.isEditing ? "is-editing" : "",
+      isCollapsed ? "is-collapsed" : "",
       opts.isNearby ? "is-nearby" : "",
       opts.isHighlighted ? "is-highlighted" : "",
       anchor && anchor.kind !== "note" && !anchor.isBroken ? "is-margin" : "",
@@ -188,6 +194,39 @@ export function renderFragmentCard(
   // Action buttons on right
   const actions = header.createDiv({ cls: "pb-card-actions" });
 
+  if (!opts.isEditing && opts.onToggleCollapse) {
+    const collapseBtn = actions.createEl("button", {
+      cls: "pb-icon-btn pb-collapse-btn",
+      attr: {
+        "aria-label": isCollapsed ? "Expand card" : "Collapse card",
+        title: isCollapsed ? "Expand card" : "Collapse card",
+      },
+    });
+    setIcon(collapseBtn, isCollapsed ? "chevron-right" : "chevron-down");
+    collapseBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      opts.onToggleCollapse?.(fragment.path);
+    });
+  }
+
+  if (!opts.isEditing && opts.quickAttachNote) {
+    const targetNote = opts.quickAttachNote;
+    const attachBtn = actions.createEl("button", {
+      cls: "pb-icon-btn pb-quick-attach-btn",
+      attr: {
+        "aria-label": `Attach to ${targetNote.basename}`,
+        title: `Attach to “${targetNote.basename}”`,
+      },
+    });
+    setIcon(attachBtn, "file-input");
+    attachBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const link = cb.store.makeWikilinkToFile(targetNote);
+      await cb.store.addTarget(fragment.path, link);
+      new Notice(`Attached to ${targetNote.basename}`);
+    });
+  }
+
   let commitInlineEdit: (() => Promise<void>) | null = null;
 
   const editBtn = actions.createEl("button", {
@@ -253,7 +292,7 @@ export function renderFragmentCard(
     });
   }
 
-  // --- Body: Rendered Markdown OR Inline Textarea Editor ---
+  // --- Body: Collapsed summary OR Rendered Markdown OR Inline Textarea Editor ---
   const bodyContainer = card.createDiv({ cls: "pb-card-body" });
 
   if (opts.isEditing) {
@@ -263,6 +302,17 @@ export function renderFragmentCard(
       opts.onRequestEdit,
       cb
     );
+  } else if (isCollapsed) {
+    const summaryText = summarizeCollapsedBody(fragment.body);
+    const summaryEl = bodyContainer.createDiv({
+      cls: "pb-card-collapsed-summary",
+      text: summaryText,
+      attr: { title: "Click to expand card" },
+    });
+    summaryEl.addEventListener("click", (e) => {
+      e.stopPropagation();
+      opts.onToggleCollapse?.(fragment.path);
+    });
   } else {
     renderMarkdownPreview(bodyContainer, fragment, opts.onRequestEdit, cb);
   }
@@ -326,7 +376,26 @@ function renderMarkdownPreview(
     previewEl,
     fragment.path,
     cb.component
-  );
+  ).then(() => {
+    // Auto-clamp very tall cards with a clean "Show more" toggle
+    const MAX_PREVIEW_PX = 260;
+    window.requestAnimationFrame(() => {
+      if (!previewEl.isConnected) return;
+      if (previewEl.scrollHeight > MAX_PREVIEW_PX + 24) {
+        previewEl.addClass("is-clamped");
+        const moreBtn = container.createEl("button", {
+          cls: "pb-show-more-btn",
+          text: "Show more",
+        });
+        moreBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const expanded = !previewEl.hasClass("is-clamped");
+          previewEl.toggleClass("is-clamped", expanded);
+          moreBtn.setText(expanded ? "Show more" : "Show less");
+        });
+      }
+    });
+  });
 
   // Intercept internal Obsidian links inside rendered Markdown
   previewEl.addEventListener("click", (e) => {
@@ -780,4 +849,18 @@ async function requestDeleteFragment(
     onDetachOnly,
     onConfirmTrash: performTrash,
   }).open();
+}
+
+function summarizeCollapsedBody(body: string): string {
+  const clean = body
+    .replace(/!\[\[[^\]]+\]\]/g, "[Image]")
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, "[Image]")
+    .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, target, alias) => alias || target)
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/^#+\s*/gm, "")
+    .replace(/^>\s*/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return "(Empty card)";
+  return clean.length > 90 ? `${clean.slice(0, 89).trimEnd()}…` : clean;
 }

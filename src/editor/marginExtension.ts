@@ -14,6 +14,7 @@ import {
   computeSelectionOccurrence,
   findBlockLineRange,
 } from "../utils/blocks";
+import { CARD_DRAG_MIME } from "../ui/fragmentCard";
 
 export const refreshMarginIndicatorsEffect = StateEffect.define<null>();
 
@@ -77,6 +78,8 @@ export interface MarginExtensionHooks {
   onClickMarginBadge: (fragmentPath: string, noteFile: TFile) => void;
   onCursorLineChange: (filePath: string, line: number) => void;
   onCreateMarginFromSelection: (noteFile: TFile) => void;
+  onClipSelection: (noteFile: TFile) => void;
+  onDropCardIntoEditor: (fragmentPath: string, noteFile: TFile) => void;
 }
 
 interface PendingDeco {
@@ -108,18 +111,19 @@ export function createMarginExtension(hooks: MarginExtensionHooks) {
       private trackedInlineSpans = new Map<string, TrackedInlineSpan>();
       private syncAnchorTimers = new Map<string, number>();
 
-      // Floating quick-margin button on text selection
-      private floatBtn: HTMLButtonElement;
+      // Floating quick-margin + clip toolbar on text selection
+      private floatBar: HTMLDivElement;
       private isPointerSelecting = false;
       private selectionBtnRaf: number | null = null;
       private onMouseDownBound: () => void;
       private onMouseUpBound: () => void;
       private onScrollBound: () => void;
       private onBlurBound: () => void;
+      private onDropBound: (e: DragEvent) => void;
 
       constructor(view: EditorView) {
         this.view = view;
-        this.floatBtn = this.createSelectionButton();
+        this.floatBar = this.createSelectionToolbar();
 
         this.onMouseDownBound = () => {
           this.isPointerSelecting = true;
@@ -136,6 +140,15 @@ export function createMarginExtension(hooks: MarginExtensionHooks) {
         this.onBlurBound = () => {
           this.hideSelectionButton();
         };
+        this.onDropBound = (e: DragEvent) => {
+          const draggedPath = e.dataTransfer?.getData(CARD_DRAG_MIME);
+          if (!draggedPath) return;
+          const info = this.view.state.field(editorInfoField, false);
+          const file = info?.file;
+          if (file && !hooks.store.isFragmentFile(file)) {
+            hooks.onDropCardIntoEditor(draggedPath, file);
+          }
+        };
 
         view.dom.addEventListener("mousedown", this.onMouseDownBound);
         const win = view.dom.ownerDocument.defaultView ?? window;
@@ -144,6 +157,7 @@ export function createMarginExtension(hooks: MarginExtensionHooks) {
           passive: true,
         });
         view.contentDOM.addEventListener("blur", this.onBlurBound);
+        view.contentDOM.addEventListener("drop", this.onDropBound, true);
 
         this.decorations = this.buildDecorations(view, false);
         this.reportCursorLine(view);
@@ -159,7 +173,8 @@ export function createMarginExtension(hooks: MarginExtensionHooks) {
         win.removeEventListener("mouseup", this.onMouseUpBound);
         this.view.scrollDOM.removeEventListener("scroll", this.onScrollBound);
         this.view.contentDOM.removeEventListener("blur", this.onBlurBound);
-        this.floatBtn.remove();
+        this.view.contentDOM.removeEventListener("drop", this.onDropBound, true);
+        this.floatBar.remove();
         for (const timer of this.syncAnchorTimers.values()) {
           window.clearTimeout(timer);
         }
@@ -208,21 +223,25 @@ export function createMarginExtension(hooks: MarginExtensionHooks) {
         }
       }
 
-      private createSelectionButton(): HTMLButtonElement {
+      private createSelectionToolbar(): HTMLDivElement {
         const doc = this.view.dom.ownerDocument;
-        const btn = doc.createElement("button");
-        btn.type = "button";
-        btn.className = "pb-selection-float-btn is-hidden";
-        btn.title = "Add Pasteboard margin note to selection";
-        btn.setAttribute("aria-label", "Add Pasteboard margin note to selection");
-        btn.textContent = "¶+";
+        const bar = doc.createElement("div");
+        bar.className = "pb-selection-float-bar is-hidden";
 
-        // Prevent mousedown from collapsing the editor selection before click runs
-        btn.addEventListener("mousedown", (e) => {
+        const preventBlur = (e: MouseEvent) => {
           e.preventDefault();
           e.stopPropagation();
-        });
-        btn.addEventListener("click", (e) => {
+        };
+
+        // Action 1: Add margin note to selection
+        const marginBtn = doc.createElement("button");
+        marginBtn.type = "button";
+        marginBtn.className = "pb-selection-float-btn";
+        marginBtn.title = "Add Pasteboard margin note to selection";
+        marginBtn.setAttribute("aria-label", "Add Pasteboard margin note to selection");
+        marginBtn.textContent = "¶+";
+        marginBtn.addEventListener("mousedown", preventBlur);
+        marginBtn.addEventListener("click", (e) => {
           e.preventDefault();
           e.stopPropagation();
           const info = this.view.state.field(editorInfoField, false);
@@ -233,10 +252,36 @@ export function createMarginExtension(hooks: MarginExtensionHooks) {
           }
         });
 
+        const sep = doc.createElement("span");
+        sep.className = "pb-selection-float-sep";
+
+        // Action 2: Clip selection to Pasteboard with source link
+        const clipBtn = doc.createElement("button");
+        clipBtn.type = "button";
+        clipBtn.className = "pb-selection-float-btn";
+        clipBtn.title = "Clip selection to Pasteboard (with source link)";
+        clipBtn.setAttribute("aria-label", "Clip selection to Pasteboard");
+        clipBtn.textContent = "Clip";
+        clipBtn.addEventListener("mousedown", preventBlur);
+        clipBtn.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const info = this.view.state.field(editorInfoField, false);
+          const file = info?.file;
+          this.hideSelectionButton();
+          if (file && !hooks.store.isFragmentFile(file)) {
+            hooks.onClipSelection(file);
+          }
+        });
+
+        bar.appendChild(marginBtn);
+        bar.appendChild(sep);
+        bar.appendChild(clipBtn);
+
         // Attach to document.body so CSS `contain`/`transform` on Obsidian panes
         // never offsets `position: fixed` viewport coordinates
-        doc.body.appendChild(btn);
-        return btn;
+        doc.body.appendChild(bar);
+        return bar;
       }
 
       private hideSelectionButton(): void {
@@ -244,7 +289,7 @@ export function createMarginExtension(hooks: MarginExtensionHooks) {
           window.cancelAnimationFrame(this.selectionBtnRaf);
           this.selectionBtnRaf = null;
         }
-        this.floatBtn.classList.add("is-hidden");
+        this.floatBar.classList.add("is-hidden");
       }
 
       private scheduleSelectionButtonUpdate(view: EditorView): void {
@@ -305,24 +350,24 @@ export function createMarginExtension(hooks: MarginExtensionHooks) {
         }
 
         // Position neatly right above the text cursor (or below if very close to top)
-        const btnWidth = 34;
-        const btnHeight = 24;
-        let top = cursorCoords.top - btnHeight - 6;
+        const barWidth = 76;
+        const barHeight = 24;
+        let top = cursorCoords.top - barHeight - 6;
         if (top < editorRect.top + 4) {
           top = cursorCoords.bottom + 6;
         }
         const anchorX =
           sel.head >= sel.anchor ? cursorCoords.right : cursorCoords.left;
         const minLeft = editorRect.left + 8;
-        const maxLeft = Math.max(minLeft, editorRect.right - btnWidth - 8);
+        const maxLeft = Math.max(minLeft, editorRect.right - barWidth - 8);
         const left = Math.max(
           minLeft,
-          Math.min(anchorX - btnWidth / 2, maxLeft)
+          Math.min(anchorX - barWidth / 2, maxLeft)
         );
 
-        this.floatBtn.style.top = `${Math.round(top)}px`;
-        this.floatBtn.style.left = `${Math.round(left)}px`;
-        this.floatBtn.classList.remove("is-hidden");
+        this.floatBar.style.top = `${Math.round(top)}px`;
+        this.floatBar.style.left = `${Math.round(left)}px`;
+        this.floatBar.classList.remove("is-hidden");
       }
 
       private reportCursorLine(view: EditorView): void {

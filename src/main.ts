@@ -39,8 +39,11 @@ export default class PasteboardPlugin extends Plugin {
           leaf,
           this.store,
           () => this.settings,
-          async (name) => {
-            await this.addSavedShelf(name);
+          {
+            addSavedShelf: async (name) => this.addSavedShelf(name),
+            renameSavedShelf: async (oldName, newName) =>
+              this.renameSavedShelf(oldName, newName),
+            deleteSavedShelf: async (name) => this.deleteSavedShelf(name),
           }
         )
     );
@@ -66,18 +69,66 @@ export default class PasteboardPlugin extends Plugin {
           view?.setActiveEditorLine(filePath, line);
         },
         onCreateMarginFromSelection: (noteFile) => {
-          const leaves = this.app.workspace.getLeavesOfType("markdown");
-          const match = leaves.find(
-            (leaf) =>
-              leaf.view instanceof MarkdownView &&
-              leaf.view.file?.path === noteFile.path
-          );
-          if (match && match.view instanceof MarkdownView) {
-            void this.createMarginNoteForEditor(match.view.editor, noteFile);
+          const mdView = this.findMarkdownViewForFile(noteFile);
+          if (mdView) {
+            void this.createMarginNoteForEditor(mdView.editor, noteFile);
           }
+        },
+        onClipSelection: (noteFile) => {
+          const mdView = this.findMarkdownViewForFile(noteFile);
+          if (mdView) {
+            void this.clipSelectionFromEditor(mdView.editor, noteFile);
+          }
+        },
+        onDropCardIntoEditor: (fragmentPath, noteFile) => {
+          void this.store.recordUsedIn(fragmentPath, noteFile);
         },
       })
     );
+
+    // Reading View margin indicators (shows clickable ¶ badges when reviewing rendered notes)
+    this.registerMarkdownPostProcessor((el, ctx) => {
+      if (!this.settings.showEditorMarginIndicators) return;
+      const file = this.app.vault.getAbstractFileByPath(ctx.sourcePath);
+      if (!(file instanceof TFile) || this.store.isFragmentFile(file)) return;
+
+      const sectionInfo = ctx.getSectionInfo(el);
+      if (!sectionInfo) return;
+
+      const entries = this.store
+        .getAnchoredEntriesForFile(file)
+        .filter(
+          (entry) =>
+            entry.anchor.line !== null &&
+            entry.anchor.line >= sectionInfo.lineStart &&
+            entry.anchor.line <= sectionInfo.lineEnd
+        );
+
+      if (entries.length === 0) return;
+
+      const targetEl =
+        (el.querySelector("p, h1, h2, h3, h4, h5, h6, li, blockquote") as HTMLElement | null) ??
+        el;
+      if (targetEl.querySelector(".pb-editor-margin-badge")) return;
+
+      const first = entries[0];
+      const badge = targetEl.createEl("button", {
+        type: "button",
+        cls: "pb-editor-margin-badge is-reading",
+        text: entries.length > 1 ? `¶ ${entries.length}` : "¶",
+        attr: {
+          title:
+            entries.length === 1
+              ? `Pasteboard margin note: ${first.fragment.body.slice(0, 72) || "click to view"}`
+              : `${entries.length} Pasteboard margin notes here (click to view)`,
+        },
+      });
+      badge.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void this.revealFragmentInSidebar(first.fragment.path, file);
+      });
+    });
 
     // Refresh CM6 margin badges whenever fragments change
     this.unsubscribeEditorRefresh = this.store.onChange(() => {
@@ -152,6 +203,48 @@ export default class PasteboardPlugin extends Plugin {
       this.settings.savedShelves.push(clean);
       await this.saveSettings();
     }
+  }
+
+  async renameSavedShelf(oldName: string, newName: string): Promise<void> {
+    const cleanNew = newName.trim();
+    if (!cleanNew) return;
+    const oldKey = oldName.trim().toLowerCase();
+    const updated = this.settings.savedShelves.map((s) =>
+      s.trim().toLowerCase() === oldKey ? cleanNew : s
+    );
+    if (!updated.some((s) => s.trim().toLowerCase() === cleanNew.toLowerCase())) {
+      updated.push(cleanNew);
+    }
+    this.settings.savedShelves = Array.from(new Set(updated));
+    await this.saveSettings();
+    const count = await this.store.renameShelf(oldName, cleanNew);
+    new Notice(
+      `Renamed shelf to “${cleanNew}” (${count} fragment${count === 1 ? "" : "s"} updated)`
+    );
+  }
+
+  async deleteSavedShelf(name: string): Promise<void> {
+    const key = name.trim().toLowerCase();
+    this.settings.savedShelves = this.settings.savedShelves.filter(
+      (s) => s.trim().toLowerCase() !== key
+    );
+    await this.saveSettings();
+    const count = await this.store.deleteShelf(name);
+    new Notice(
+      count > 0
+        ? `Deleted shelf “${name}” (removed from ${count} fragment${count === 1 ? "" : "s"})`
+        : `Deleted shelf “${name}”`
+    );
+  }
+
+  private findMarkdownViewForFile(file: TFile): MarkdownView | null {
+    const active = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (active && active.file?.path === file.path) return active;
+    const leaves = this.app.workspace.getLeavesOfType("markdown");
+    const match = leaves.find(
+      (leaf) => leaf.view instanceof MarkdownView && leaf.view.file?.path === file.path
+    );
+    return match && match.view instanceof MarkdownView ? match.view : null;
   }
 
   getExistingView(): PasteboardView | null {
@@ -253,7 +346,24 @@ export default class PasteboardPlugin extends Plugin {
           targets: ctx.targets,
           shelves: ctx.shelves,
         });
-        await view.focusAndEditFragment(frag.path);
+        await view.focusAndEditFragment(frag.path, null, true);
+      },
+    });
+
+    this.addCommand({
+      id: "cleanup-unused-block-ids",
+      name: "Clean up unused Pasteboard block IDs in current note",
+      editorCallback: async (editor, ctx) => {
+        if (!ctx.file || this.store.isFragmentFile(ctx.file)) return;
+        const removed = await this.store.cleanupUnusedBlockIdsInNote(
+          ctx.file,
+          editor
+        );
+        new Notice(
+          removed > 0
+            ? `Cleaned up ${removed} unused Pasteboard block ID${removed === 1 ? "" : "s"}`
+            : "No unused Pasteboard block IDs found in this note"
+        );
       },
     });
   }
@@ -353,7 +463,7 @@ export default class PasteboardPlugin extends Plugin {
     });
 
     const view = await this.activateView();
-    await view.focusAndEditFragment(frag.path, file);
+    await view.focusAndEditFragment(frag.path, file, true);
   }
 
   private async clipSelectionFromEditor(

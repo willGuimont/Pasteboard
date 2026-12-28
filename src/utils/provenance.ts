@@ -14,11 +14,28 @@ export interface ExtractedClip {
 }
 
 /**
+ * Strip Windows/macOS CF_HTML header envelope so HTML-to-Markdown converters
+ * only see the actual copied fragment markup.
+ */
+function stripCfHtmlEnvelope(html: string): string {
+  const startMarker = "<!--StartFragment-->";
+  const endMarker = "<!--EndFragment-->";
+  const startIdx = html.indexOf(startMarker);
+  const endIdx = html.indexOf(endMarker);
+  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+    return html.slice(startIdx + startMarker.length, endIdx).trim();
+  }
+  return html.replace(/^(?:Version|StartHTML|EndHTML|StartFragment|EndFragment|SourceURL):[^\r\n]*\r?\n/gim, "").trim();
+}
+
+/**
  * Extract clean Markdown and source URL from clipboard/drop payloads.
+ * Pass Obsidian's `htmlToMarkdown` as `htmlToMd` to preserve rich web formatting.
  */
 export function extractClipFromPayload(
   plainText: string,
-  htmlText?: string
+  htmlText?: string,
+  htmlToMd?: (html: string) => string
 ): ExtractedClip {
   const trimmedPlain = plainText.trim();
   const trimmedHtml = (htmlText || "").trim();
@@ -58,7 +75,7 @@ export function extractClipFromPayload(
     };
   }
 
-  // 3. Rich HTML pasted from browser (try extracting links / image src / source URL)
+  // 3. Rich HTML pasted from browser
   if (trimmedHtml) {
     const imgInfo = extractFirstImageFromHtml(trimmedHtml);
     if (!trimmedPlain && imgInfo) {
@@ -76,6 +93,33 @@ export function extractClipFromPayload(
       const linkInfo = extractFirstLinkFromHtml(trimmedHtml);
       if (linkInfo && /^https?:\/\//i.test(linkInfo.href)) {
         sourceUrl = linkInfo.href;
+      }
+    }
+
+    // Convert rich HTML to Markdown when converter is supplied
+    if (htmlToMd) {
+      const fragmentHtml = stripCfHtmlEnvelope(trimmedHtml);
+      if (fragmentHtml) {
+        try {
+          const converted = htmlToMd(fragmentHtml).trim();
+          if (converted) {
+            if (!sourceUrl) {
+              const urlInMd = converted.match(/https?:\/\/[^\s<>")\]]+/i);
+              if (urlInMd) sourceUrl = urlInMd[0];
+            }
+            if (sourceUrl && !sourceContext) {
+              sourceContext = safeHostname(sourceUrl);
+            }
+            return {
+              body: converted,
+              sourceUrl,
+              sourceContext,
+              titleHint: trimmedPlain || converted,
+            };
+          }
+        } catch {
+          // Fall back cleanly to plain text below
+        }
       }
     }
   }
@@ -194,6 +238,39 @@ export function formatRelativeTime(isoString: string, now = Date.now()): string 
     return `${months[date.getMonth()]} ${date.getDate()}`;
   }
   return `${months[date.getMonth()]} ${date.getDate()}, ${date.getFullYear()}`;
+}
+
+export type TimeBucket =
+  | "Today"
+  | "Yesterday"
+  | "This Week"
+  | "This Month"
+  | "Older";
+
+/**
+ * Bucket an ISO timestamp into human-friendly episodic timeline sections.
+ */
+export function getTimeBucket(isoString: string, nowMs = Date.now()): TimeBucket {
+  const parsed = Date.parse(isoString);
+  if (Number.isNaN(parsed)) return "Older";
+
+  const now = new Date(nowMs);
+  const startOfToday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate()
+  ).getTime();
+  const dayMs = 24 * 60 * 60 * 1000;
+
+  if (parsed >= startOfToday) return "Today";
+  if (parsed >= startOfToday - dayMs) return "Yesterday";
+  if (parsed >= startOfToday - 6 * dayMs) return "This Week";
+
+  const d = new Date(parsed);
+  if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth()) {
+    return "This Month";
+  }
+  return "Older";
 }
 
 /**

@@ -384,8 +384,37 @@ function offsetToLineCh(
 }
 
 /**
- * Format a concise inline quote preview for an anchored word/sentence pill.
+ * Identify Pasteboard-generated block IDs (e.g. "p7k2m9") so automated cleanup
+ * never strips a user's own hand-written block IDs.
  */
+export function isPasteboardBlockId(id: string): boolean {
+  return /^p[a-z0-9]{5,}$/i.test(id);
+}
+
+/**
+ * Strip Pasteboard-generated trailing block IDs from `lines` unless they are in `keepIds`.
+ * Returns updated lines and the list of removed block IDs.
+ */
+export function stripUnusedPasteboardBlockIds(
+  lines: string[],
+  keepIds: Set<string>
+): { lines: string[]; removedIds: string[] } {
+  const keepLower = new Set<string>();
+  for (const id of keepIds) keepLower.add(id.toLowerCase());
+
+  const removedIds: string[] = [];
+  const nextLines = lines.map((line) => {
+    const id = extractBlockIdFromLine(line);
+    if (!id) return line;
+    if (!isPasteboardBlockId(id)) return line;
+    if (keepLower.has(id.toLowerCase())) return line;
+
+    removedIds.push(id);
+    return line.replace(/\s*\^[a-zA-Z0-9-]+\s*$/, "");
+  });
+
+  return { lines: nextLines, removedIds };
+}
 export function formatAnchorQuotePreview(
   anchorText: string,
   maxLength = 46

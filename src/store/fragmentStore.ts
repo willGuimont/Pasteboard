@@ -1,6 +1,7 @@
 import {
   App,
   CachedMetadata,
+  Editor,
   MarkdownView,
   TAbstractFile,
   TFile,
@@ -33,6 +34,7 @@ import {
   findInlineAnchorRange,
   formatAnchorQuotePreview,
   makeBlockSnippet,
+  stripUnusedPasteboardBlockIds,
 } from "../utils/blocks";
 import {
   formatFilenameDatePrefix,
@@ -996,6 +998,142 @@ export class FragmentStore {
     await this.updateMeta(path, {
       shelves: frag.meta.shelves.filter((s) => s !== shelfName),
     });
+  }
+
+  /**
+   * Rename a project shelf across all fragments referencing it.
+   */
+  async renameShelf(oldName: string, newName: string): Promise<number> {
+    const cleanNew = newName.trim();
+    if (!cleanNew) return 0;
+    const oldKey = oldName.trim().toLowerCase();
+    let updatedCount = 0;
+
+    for (const frag of this.fragments.values()) {
+      const hasOld = frag.meta.shelves.some(
+        (s) => s.trim().toLowerCase() === oldKey
+      );
+      if (!hasOld) continue;
+      const nextShelves = uniqueStrings(
+        frag.meta.shelves.map((s) =>
+          s.trim().toLowerCase() === oldKey ? cleanNew : s
+        )
+      );
+      await this.updateMeta(frag.path, { shelves: nextShelves });
+      updatedCount++;
+    }
+    return updatedCount;
+  }
+
+  /**
+   * Remove a project shelf label from all fragments referencing it (keeps all fragment files).
+   */
+  async deleteShelf(shelfName: string): Promise<number> {
+    const key = shelfName.trim().toLowerCase();
+    let updatedCount = 0;
+
+    for (const frag of this.fragments.values()) {
+      const hasShelf = frag.meta.shelves.some(
+        (s) => s.trim().toLowerCase() === key
+      );
+      if (!hasShelf) continue;
+      const nextShelves = frag.meta.shelves.filter(
+        (s) => s.trim().toLowerCase() !== key
+      );
+      await this.updateMeta(frag.path, { shelves: nextShelves });
+      updatedCount++;
+    }
+    return updatedCount;
+  }
+
+  /**
+   * Check whether `fragment` is already attached (at note, heading, or block level) to `noteFile`.
+   */
+  isFragmentAttachedToNote(fragment: FragmentRecord, noteFile: TFile): boolean {
+    return fragment.meta.targets.some((raw) =>
+      Boolean(this.resolveTargetMatchesFile(raw, fragment.path, noteFile))
+    );
+  }
+
+  /**
+   * Clean up Pasteboard-generated `^p...` block IDs in `noteFile` that have no
+   * open margin fragments (and no other non-fragment vault notes) referencing them.
+   * Any `done` fragments referencing removed IDs are cleanly downgraded to `[[Note]]`.
+   */
+  async cleanupUnusedBlockIdsInNote(
+    noteFile: TFile,
+    editor?: Editor
+  ): Promise<number> {
+    const keepIds = new Set<string>();
+
+    // 1. Keep every block ID referenced by an OPEN fragment pointing to this note
+    const group = this.getFragmentsForNote(noteFile);
+    for (const entry of group.marginOpen) {
+      if (entry.anchor.parsed.blockId) {
+        keepIds.add(entry.anchor.parsed.blockId.toLowerCase());
+      }
+    }
+
+    // 2. Keep any block ID referenced by non-fragment notes in the vault
+    const resolvedLinks = this.app.metadataCache.resolvedLinks;
+    for (const [sourcePath, targets] of Object.entries(resolvedLinks)) {
+      if (!targets || !targets[noteFile.path]) continue;
+      const srcFile = this.app.vault.getAbstractFileByPath(sourcePath);
+      if (!(srcFile instanceof TFile) || this.isFragmentFile(srcFile)) continue;
+      const srcCache = this.app.metadataCache.getFileCache(srcFile);
+      for (const link of srcCache?.links ?? []) {
+        const parsed = parseWikilink(`[[${link.link}]]`);
+        if (parsed?.blockId) {
+          keepIds.add(parsed.blockId.toLowerCase());
+        }
+      }
+    }
+
+    // 3. Read current lines (live editor if available, else vault file)
+    let lines: string[];
+    if (editor) {
+      lines = [];
+      for (let i = 0; i < editor.lineCount(); i++) {
+        lines.push(editor.getLine(i));
+      }
+    } else {
+      const content = await this.app.vault.read(noteFile);
+      lines = content.split(/\r?\n/);
+    }
+
+    const { lines: cleanedLines, removedIds } = stripUnusedPasteboardBlockIds(
+      lines,
+      keepIds
+    );
+    if (removedIds.length === 0) return 0;
+
+    if (editor) {
+      for (let i = 0; i < lines.length; i++) {
+        if (cleanedLines[i] !== lines[i]) {
+          editor.setLine(i, cleanedLines[i]);
+        }
+      }
+    } else {
+      await this.app.vault.modify(noteFile, cleanedLines.join("\n"));
+    }
+
+    // 4. Downgrade any DONE fragments pointing to removed block IDs to whole-note links
+    const removedSet = new Set(removedIds.map((id) => id.toLowerCase()));
+    const wholeNoteLink = this.makeWikilinkToFile(noteFile);
+    for (const entry of group.done) {
+      const blockId = entry.anchor.parsed.blockId?.toLowerCase();
+      if (blockId && removedSet.has(blockId)) {
+        await this.replaceTarget(
+          entry.fragment.path,
+          entry.anchor.rawTarget,
+          wholeNoteLink
+        );
+      }
+    }
+
+    this.noteLinesCache.delete(noteFile.path);
+    this.scheduleEmit();
+    return removedIds.length;
   }
 
   async reorderFragments(orderedPaths: string[]): Promise<void> {

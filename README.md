@@ -5,7 +5,7 @@ A persistent, Markdown-backed **pasteboard and living margin** for writing essay
 > [!WARNING]
 > This project was mostly vibe coded. Use at your own risks.
 
-Inspired by Scott Jenson's *"Are we really going to use the same Desktop UX forever?"* (associative working memory & provenance) and editorial layout pasteboards, **Pasteboard** replaces the messy "scratch dump at the bottom of the file" with a dedicated sidebar where quotes, paintings/images, rough bullets, and block-anchored margin comments live beside your draft — complete with where & when you found them.
+Inspired by Scott Jenson's talk [*"Are we really going to use the same Desktop UX forever?"*](https://www.youtube.com/watch?v=V7AfAcQwLW0) ([media.ccc.de](https://media.ccc.de/v/kde2026-7-are_we_really_going_to_use_the_same_desktop_ux_forever)) on associative working memory & provenance, as well as editorial layout pasteboards, **Pasteboard** replaces the messy "scratch dump at the bottom of the file" with a dedicated sidebar where quotes, paintings/images, rough bullets, and block-anchored margin comments live beside your draft — complete with where & when you found them.
 
 ## Core Features
 
@@ -44,12 +44,18 @@ New-Item -ItemType Directory -Force -Path "C:\path\to\YourVault\.obsidian\plugin
 New-Item -ItemType SymbolicLink -Path "C:\path\to\YourVault\.obsidian\plugins\pasteboard" -Target (Get-Location)
 ```
 
-### Option B: Copy files (recommended if you sync your vault across devices)
+### Option B: Copy files / One-command deploy (recommended if you sync your vault across devices)
 
 ```bash
-mkdir -p "/path/to/YourVault/.obsidian/plugins/pasteboard"
-cp manifest.json main.js styles.css "/path/to/YourVault/.obsidian/plugins/pasteboard/"
+# One-off deploy:
+OBSIDIAN_VAULT="/path/to/YourVault" npm run deploy
+
+# Or save your vault path once in .env.local (gitignored):
+echo 'OBSIDIAN_VAULT="/path/to/YourVault"' > .env.local
+npm run deploy
 ```
+
+*(Manually, you can also copy `manifest.json`, `main.js`, and `styles.css` into `<YourVault>/.obsidian/plugins/pasteboard/`.)*
 
 Finally, in Obsidian:
 1. Open **Settings → Community plugins**, click **Reload plugins**, and enable **Pasteboard**.

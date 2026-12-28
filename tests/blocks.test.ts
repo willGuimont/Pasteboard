@@ -9,7 +9,9 @@ import {
   findNearestHeading,
   formatAnchorQuotePreview,
   generateBlockId,
+  isPasteboardBlockId,
   makeBlockSnippet,
+  stripUnusedPasteboardBlockIds,
 } from "../src/utils/blocks";
 
 describe("block anchor utilities", () => {
@@ -142,5 +144,25 @@ describe("block anchor utilities", () => {
     ];
     expect(findBlockIdLine(lines, "p7k2m9")).toBe(2);
     expect(findBlockIdLine(lines, "missing")).toBe(-1);
+  });
+
+  it("strips only unused Pasteboard-generated block IDs and preserves user IDs", () => {
+    expect(isPasteboardBlockId("p7k2m9")).toBe(true);
+    expect(isPasteboardBlockId("custom-note-id")).toBe(false);
+
+    const lines = [
+      "Keep active margin block ^p11111",
+      "Remove checked-off Pasteboard block ^p22222",
+      "Preserve user hand-written block ^my-own-anchor",
+      "Normal line without block id",
+    ];
+    const result = stripUnusedPasteboardBlockIds(lines, new Set(["p11111"]));
+    expect(result.removedIds).toEqual(["p22222"]);
+    expect(result.lines).toEqual([
+      "Keep active margin block ^p11111",
+      "Remove checked-off Pasteboard block",
+      "Preserve user hand-written block ^my-own-anchor",
+      "Normal line without block id",
+    ]);
   });
 });

@@ -427,3 +427,115 @@ export class ConfirmDeleteFragmentModal extends Modal {
     );
   }
 }
+
+/**
+ * Modal to rename an existing project shelf across all its fragments.
+ */
+export class RenameShelfModal extends Modal {
+  private currentName: string;
+  private value: string;
+  private onRename: (newName: string) => Promise<void>;
+
+  constructor(
+    app: App,
+    currentName: string,
+    onRename: (newName: string) => Promise<void>
+  ) {
+    super(app);
+    this.currentName = currentName;
+    this.value = currentName;
+    this.onRename = onRename;
+  }
+
+  onOpen(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass("pb-modal");
+    this.titleEl.setText(`Rename shelf “${this.currentName}”`);
+
+    new Setting(contentEl)
+      .setName("New shelf name")
+      .setDesc("Updates the shelf label across all fragments on this shelf.")
+      .addText((text) => {
+        text.setValue(this.value).onChange((v) => {
+          this.value = v;
+        });
+        text.inputEl.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" && this.value.trim()) {
+            e.preventDefault();
+            void this.submit();
+          }
+        });
+        window.setTimeout(() => {
+          text.inputEl.focus();
+          text.inputEl.select();
+        }, 20);
+      });
+
+    new Setting(contentEl)
+      .addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.close()))
+      .addButton((btn) =>
+        btn
+          .setButtonText("Rename")
+          .setCta()
+          .onClick(() => void this.submit())
+      );
+  }
+
+  private async submit(): Promise<void> {
+    const clean = this.value.trim();
+    if (!clean || clean === this.currentName) {
+      this.close();
+      return;
+    }
+    await this.onRename(clean);
+    this.close();
+  }
+}
+
+/**
+ * Confirmation modal for deleting a project shelf label (fragments are kept in vault).
+ */
+export class ConfirmDeleteShelfModal extends Modal {
+  private shelfName: string;
+  private fragmentCount: number;
+  private onConfirm: () => Promise<void>;
+
+  constructor(
+    app: App,
+    shelfName: string,
+    fragmentCount: number,
+    onConfirm: () => Promise<void>
+  ) {
+    super(app);
+    this.shelfName = shelfName;
+    this.fragmentCount = fragmentCount;
+    this.onConfirm = onConfirm;
+  }
+
+  onOpen(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass("pb-modal");
+    this.titleEl.setText(`Delete shelf “${this.shelfName}”?`);
+
+    contentEl.createEl("p", {
+      text:
+        this.fragmentCount > 0
+          ? `This removes the “${this.shelfName}” shelf label from ${this.fragmentCount} fragment${this.fragmentCount === 1 ? "" : "s"}. Your fragment Markdown files will NOT be deleted (unassigned ones will move to Inbox).`
+          : `Remove the empty project shelf “${this.shelfName}”?`,
+    });
+
+    new Setting(contentEl)
+      .addButton((btn) => btn.setButtonText("Cancel").onClick(() => this.close()))
+      .addButton((btn) =>
+        btn
+          .setButtonText("Delete shelf")
+          .setWarning()
+          .onClick(async () => {
+            await this.onConfirm();
+            this.close();
+          })
+      );
+  }
+}
