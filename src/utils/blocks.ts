@@ -1,3 +1,5 @@
+import type { InlineTextRange } from "../types";
+
 /**
  * Utilities for working with Obsidian Block IDs (^pb-xxxxxx) and Markdown blocks.
  * Kept pure (no Obsidian runtime imports) so they are thoroughly unit-testable.
@@ -13,6 +15,28 @@ const FENCE_RE = /^\s*(`{3,}|~{3,})/;
 export function extractBlockIdFromLine(line: string): string | null {
   const match = line.match(EXISTING_BLOCK_ID_RE);
   return match ? match[1] : null;
+}
+
+/**
+ * Find the 0-based line index of a specific block ID in `lines`.
+ * Prefers standard trailing `^id` at end of line, with a fallback match if text was typed after `^id`.
+ */
+export function findBlockIdLine(lines: string[], blockId: string): number {
+  const target = blockId.toLowerCase();
+  for (let i = 0; i < lines.length; i++) {
+    const trailing = extractBlockIdFromLine(lines[i]);
+    if (trailing && trailing.toLowerCase() === target) {
+      return i;
+    }
+  }
+  const escaped = blockId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const inlineRe = new RegExp(`(?:^|\\s)\\^${escaped}(?=\\s|$)`, "i");
+  for (let i = 0; i < lines.length; i++) {
+    if (inlineRe.test(lines[i])) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 /**
@@ -206,4 +230,171 @@ export function makeBlockSnippet(line: string, maxLength = 56): string {
   if (!clean) return "Anchored block";
   if (clean.length <= maxLength) return clean;
   return `${clean.slice(0, maxLength - 1).trimEnd()}…`;
+}
+
+/**
+ * Find the contiguous [startLine, endLine] range of the Markdown block containing `lineIdx`.
+ */
+export function findBlockLineRange(
+  lines: string[],
+  lineIdx: number
+): { startLine: number; endLine: number } {
+  if (lines.length === 0) return { startLine: 0, endLine: 0 };
+  const clamped = Math.max(0, Math.min(lineIdx, lines.length - 1));
+  const cur = lines[clamped];
+
+  if (HEADING_RE.test(cur) || /^\s*(?:[-*+]|\d+[.)])\s+/.test(cur)) {
+    return { startLine: clamped, endLine: clamped };
+  }
+
+  const isQuote = /^\s*>/.test(cur);
+  let startLine = clamped;
+  while (startLine > 0) {
+    const prev = lines[startLine - 1];
+    if (prev.trim() === "") break;
+    if (HEADING_RE.test(prev)) break;
+    if (/^\s*(?:[-*+]|\d+[.)])\s+/.test(prev)) break;
+    if (FENCE_RE.test(prev)) break;
+    if (isQuote && !/^\s*>/.test(prev)) break;
+    if (!isQuote && /^\s*>/.test(prev)) break;
+    startLine--;
+  }
+
+  let endLine = clamped;
+  while (endLine + 1 < lines.length) {
+    const next = lines[endLine + 1];
+    if (next.trim() === "") break;
+    if (HEADING_RE.test(next)) break;
+    if (/^\s*(?:[-*+]|\d+[.)])\s+/.test(next)) break;
+    if (FENCE_RE.test(next)) break;
+    if (isQuote && !/^\s*>/.test(next)) break;
+    if (!isQuote && /^\s*>/.test(next)) break;
+    endLine++;
+  }
+
+  return { startLine, endLine };
+}
+
+/**
+ * Compute the 1-based occurrence index of `selectedText` starting at `(selFromLine, selFromCh)`
+ * within the block `[startLine, endLine]`.
+ */
+export function computeSelectionOccurrence(
+  lines: string[],
+  startLine: number,
+  endLine: number,
+  selFromLine: number,
+  selFromCh: number,
+  selectedText: string
+): number {
+  if (!selectedText) return 1;
+  const blockLines = lines.slice(startLine, endLine + 1);
+  const blockText = blockLines.join("\n");
+
+  // Compute flat offset of (selFromLine, selFromCh) inside blockText
+  let targetOffset = 0;
+  for (let i = startLine; i < selFromLine && i <= endLine; i++) {
+    targetOffset += lines[i].length + 1; // +1 for "\n"
+  }
+  targetOffset += selFromCh;
+
+  let count = 0;
+  let searchFrom = 0;
+  while (searchFrom <= blockText.length) {
+    const idx = blockText.indexOf(selectedText, searchFrom);
+    if (idx === -1) break;
+    count++;
+    if (idx >= targetOffset) {
+      return count;
+    }
+    searchFrom = idx + 1;
+  }
+
+  return Math.max(1, count);
+}
+
+/**
+ * Locate the exact inline line/column range of `anchorText` (word, phrase, or sentence)
+ * within the block `[startLine, endLine]`. Falls back to the first match if the requested
+ * occurrence no longer exists, or returns null if the text was rewritten out of the block.
+ */
+export function findInlineAnchorRange(
+  lines: string[],
+  startLine: number,
+  endLine: number,
+  anchorText: string,
+  occurrence?: number | null
+): InlineTextRange | null {
+  const needle = anchorText;
+  if (!needle || lines.length === 0) return null;
+
+  const s = Math.max(0, Math.min(startLine, lines.length - 1));
+  const e = Math.max(s, Math.min(endLine, lines.length - 1));
+  const blockLines = lines.slice(s, e + 1);
+  const blockText = blockLines.join("\n");
+
+  const wanted = occurrence && occurrence > 0 ? occurrence : 1;
+  let foundOffset = -1;
+  let firstOffset = -1;
+  let count = 0;
+  let searchFrom = 0;
+
+  while (searchFrom <= blockText.length) {
+    const idx = blockText.indexOf(needle, searchFrom);
+    if (idx === -1) break;
+    if (firstOffset === -1) firstOffset = idx;
+    count++;
+    if (count === wanted) {
+      foundOffset = idx;
+      break;
+    }
+    searchFrom = idx + 1;
+  }
+
+  const startOffset = foundOffset !== -1 ? foundOffset : firstOffset;
+  if (startOffset === -1) return null;
+  const endOffset = startOffset + needle.length;
+
+  const fromPos = offsetToLineCh(blockLines, s, startOffset);
+  const toPos = offsetToLineCh(blockLines, s, endOffset);
+
+  return {
+    fromLine: fromPos.line,
+    fromCh: fromPos.ch,
+    toLine: toPos.line,
+    toCh: toPos.ch,
+  };
+}
+
+function offsetToLineCh(
+  blockLines: string[],
+  baseLine: number,
+  offset: number
+): { line: number; ch: number } {
+  let remaining = offset;
+  for (let i = 0; i < blockLines.length; i++) {
+    const len = blockLines[i].length;
+    if (remaining <= len) {
+      return { line: baseLine + i, ch: remaining };
+    }
+    remaining -= len + 1; // +1 for "\n"
+  }
+  const lastIdx = Math.max(0, blockLines.length - 1);
+  return { line: baseLine + lastIdx, ch: blockLines[lastIdx]?.length ?? 0 };
+}
+
+/**
+ * Format a concise inline quote preview for an anchored word/sentence pill.
+ */
+export function formatAnchorQuotePreview(
+  anchorText: string,
+  maxLength = 46
+): string {
+  const singleLine = anchorText.replace(/\s+/g, " ").trim();
+  if (!singleLine) return "Anchored selection";
+  const clipped =
+    singleLine.length <= maxLength
+      ? singleLine
+      : `${singleLine.slice(0, maxLength - 1).trimEnd()}…`;
+  return `“${clipped}”`;
 }

@@ -1,6 +1,7 @@
 import {
   App,
   CachedMetadata,
+  MarkdownView,
   TAbstractFile,
   TFile,
   TFolder,
@@ -26,7 +27,13 @@ import {
   stripFrontmatter,
   uniqueStrings,
 } from "../utils/wikilinks";
-import { makeBlockSnippet } from "../utils/blocks";
+import {
+  findBlockIdLine,
+  findBlockLineRange,
+  findInlineAnchorRange,
+  formatAnchorQuotePreview,
+  makeBlockSnippet,
+} from "../utils/blocks";
 import {
   formatFilenameDatePrefix,
   formatLocalIsoTimestamp,
@@ -253,6 +260,12 @@ export class FragmentStore {
       ? String(fm.created)
       : formatLocalIsoTimestamp(new Date(file.stat.ctime || Date.now()));
 
+    const anchorOccRaw = Number(fm.anchor_occurrence);
+    const anchorOccurrence =
+      Number.isFinite(anchorOccRaw) && anchorOccRaw > 0
+        ? Math.floor(anchorOccRaw)
+        : null;
+
     return {
       created: createdRaw,
       source: fm.source ? String(fm.source).trim() : "",
@@ -263,6 +276,8 @@ export class FragmentStore {
       status,
       used_in: toStringArray(fm.used_in),
       order: Number.isFinite(orderNum) ? orderNum : 0,
+      anchor_text: fm.anchor_text ? String(fm.anchor_text).trim() : "",
+      anchor_occurrence: anchorOccurrence,
     };
   }
 
@@ -380,38 +395,102 @@ export class FragmentStore {
   }
 
   /**
-   * Resolve anchor metadata (line number, broken state, preview snippet) for a target in `noteFile`.
+   * Read live lines from an open MarkdownView editor for `file` if present,
+   * falling back to cached file lines. Ensures newly inserted ^block-ids resolve
+   * immediately before Obsidian's metadataCache finishes re-indexing.
+   */
+  private getLiveOrCachedNoteLines(file: TFile): string[] | null {
+    const leaves = this.app.workspace.getLeavesOfType("markdown");
+    for (const leaf of leaves) {
+      if (leaf.view instanceof MarkdownView && leaf.view.file?.path === file.path) {
+        const editor = leaf.view.editor;
+        const count = editor.lineCount();
+        const lines: string[] = [];
+        for (let i = 0; i < count; i++) {
+          lines.push(editor.getLine(i));
+        }
+        return lines;
+      }
+    }
+    return this.getCachedNoteLines(file);
+  }
+
+  /**
+   * Resolve anchor metadata (line number, optional inline word/sentence range,
+   * broken state, preview snippet) for a target in `noteFile`.
+   * Always prefers live editor lines over Obsidian's debounced metadataCache so
+   * anchor positions never lag or break when lines above are added/edited.
    */
   resolveAnchorInfo(
     rawTarget: string,
     parsed: ParsedWikilink,
-    noteFile: TFile
+    noteFile: TFile,
+    anchorText = "",
+    anchorOccurrence: number | null = null,
+    overrideLines?: string[]
   ): ResolvedAnchorInfo {
     const cache = this.app.metadataCache.getFileCache(noteFile);
-    const lines = this.getCachedNoteLines(noteFile);
+    const lines = overrideLines ?? this.getLiveOrCachedNoteLines(noteFile);
+
+    const resolveInline = (baseLine: number) => {
+      if (!anchorText || !lines) return null;
+      const range = findBlockLineRange(lines, baseLine);
+      return findInlineAnchorRange(
+        lines,
+        range.startLine,
+        range.endLine,
+        anchorText,
+        anchorOccurrence
+      );
+    };
 
     if (parsed.blockId) {
-      const block = cache?.blocks?.[parsed.blockId.toLowerCase()];
-      if (block) {
-        const line = block.position.start.line;
-        const snippet =
-          lines && lines[line] !== undefined
-            ? makeBlockSnippet(lines[line])
+      const targetId = parsed.blockId.toLowerCase();
+      let resolvedLine: number | null = null;
+
+      // 1. Live / cached lines FIRST (always up-to-date during editing)
+      if (lines) {
+        const liveIdx = findBlockIdLine(lines, parsed.blockId);
+        if (liveIdx !== -1) {
+          resolvedLine = liveIdx;
+        }
+      }
+
+      // 2. Fallback to metadataCache when live lines aren't loaded yet
+      if (resolvedLine === null && !lines) {
+        const block = cache?.blocks?.[targetId];
+        if (block) {
+          resolvedLine = block.position.start.line;
+        }
+      }
+
+      if (resolvedLine !== null) {
+        const inlineRange = resolveInline(resolvedLine);
+        const fallbackSnippet =
+          lines && lines[resolvedLine] !== undefined
+            ? makeBlockSnippet(lines[resolvedLine])
             : `^${parsed.blockId}`;
         return {
           rawTarget,
           parsed,
           kind: "block",
-          line,
+          line: inlineRange ? inlineRange.fromLine : resolvedLine,
+          inlineRange,
+          anchorText,
           isBroken: false,
-          previewText: snippet,
+          previewText: inlineRange
+            ? formatAnchorQuotePreview(anchorText)
+            : fallbackSnippet,
         };
       }
+
       return {
         rawTarget,
         parsed,
         kind: "block",
         line: null,
+        inlineRange: null,
+        anchorText,
         isBroken: true,
         previewText: `^${parsed.blockId} (anchor not found)`,
       };
@@ -419,24 +498,55 @@ export class FragmentStore {
 
     if (parsed.heading) {
       const targetHeading = parsed.heading.trim().toLowerCase();
-      const headingObj = cache?.headings?.find(
-        (h) => h.heading.trim().toLowerCase() === targetHeading
-      );
-      if (headingObj) {
+      let resolvedLine: number | null = null;
+      let resolvedTitle = parsed.heading;
+
+      // 1. Live / cached lines FIRST
+      if (lines) {
+        for (let i = 0; i < lines.length; i++) {
+          const m = lines[i].match(/^#{1,6}\s+(.+?)(?:\s+#+)?\s*$/);
+          if (m && m[1].trim().toLowerCase() === targetHeading) {
+            resolvedLine = i;
+            resolvedTitle = m[1].trim();
+            break;
+          }
+        }
+      }
+
+      // 2. Fallback to metadataCache when live lines aren't loaded yet
+      if (resolvedLine === null && !lines) {
+        const headingObj = cache?.headings?.find(
+          (h) => h.heading.trim().toLowerCase() === targetHeading
+        );
+        if (headingObj) {
+          resolvedLine = headingObj.position.start.line;
+          resolvedTitle = headingObj.heading;
+        }
+      }
+
+      if (resolvedLine !== null) {
+        const inlineRange = resolveInline(resolvedLine);
         return {
           rawTarget,
           parsed,
           kind: "heading",
-          line: headingObj.position.start.line,
+          line: resolvedLine,
+          inlineRange,
+          anchorText,
           isBroken: false,
-          previewText: headingObj.heading,
+          previewText: inlineRange
+            ? formatAnchorQuotePreview(anchorText)
+            : resolvedTitle,
         };
       }
+
       return {
         rawTarget,
         parsed,
         kind: "heading",
         line: null,
+        inlineRange: null,
+        anchorText,
         isBroken: true,
         previewText: `${parsed.heading} (heading not found)`,
       };
@@ -447,6 +557,8 @@ export class FragmentStore {
       parsed,
       kind: "note",
       line: null,
+      inlineRange: null,
+      anchorText: "",
       isBroken: false,
       previewText: noteFile.basename,
     };
@@ -456,7 +568,10 @@ export class FragmentStore {
    * Return fragments attached to a note, split into Margin (valid block/heading anchors),
    * Pasteboard (whole-note or fallback broken anchors), and Done.
    */
-  getFragmentsForNote(noteFile: TFile): NoteFragmentsGroup {
+  getFragmentsForNote(
+    noteFile: TFile,
+    overrideLines?: string[]
+  ): NoteFragmentsGroup {
     const marginOpen: NoteFragmentEntry[] = [];
     const pasteboardOpen: NoteFragmentEntry[] = [];
     const done: NoteFragmentEntry[] = [];
@@ -478,7 +593,10 @@ export class FragmentStore {
       const anchor = this.resolveAnchorInfo(
         bestMatch.raw,
         bestMatch.parsed,
-        noteFile
+        noteFile,
+        frag.meta.anchor_text,
+        frag.meta.anchor_occurrence,
+        overrideLines
       );
       const entry: NoteFragmentEntry = { fragment: frag, anchor };
 
@@ -491,10 +609,13 @@ export class FragmentStore {
       }
     }
 
-    // Margin cards follow document reading order (top -> bottom)
+    // Margin cards follow document reading order (top -> bottom, left -> right within a line)
     marginOpen.sort((a, b) => {
       const lineDiff = (a.anchor.line ?? 0) - (b.anchor.line ?? 0);
       if (lineDiff !== 0) return lineDiff;
+      const chA = a.anchor.inlineRange?.fromCh ?? Number.MAX_SAFE_INTEGER;
+      const chB = b.anchor.inlineRange?.fromCh ?? Number.MAX_SAFE_INTEGER;
+      if (chA !== chB) return chA - chB;
       return compareOrderThenCreated(a.fragment, b.fragment);
     });
 
@@ -508,6 +629,17 @@ export class FragmentStore {
     );
 
     return { marginOpen, pasteboardOpen, done };
+  }
+
+  /**
+   * Open margin entries (both inline word/sentence anchors and whole-block anchors)
+   * for `noteFile`, sorted in reading order.
+   */
+  getAnchoredEntriesForFile(
+    noteFile: TFile,
+    overrideLines?: string[]
+  ): NoteFragmentEntry[] {
+    return this.getFragmentsForNote(noteFile, overrideLines).marginOpen;
   }
 
   /**
@@ -575,6 +707,12 @@ export class FragmentStore {
     if (input.sourceContext?.trim()) {
       fmObj.source_context = input.sourceContext.trim();
     }
+    if (input.anchorText?.trim()) {
+      fmObj.anchor_text = input.anchorText.trim();
+      if (input.anchorOccurrence && input.anchorOccurrence > 1) {
+        fmObj.anchor_occurrence = input.anchorOccurrence;
+      }
+    }
 
     const yamlText = stringifyYaml(fmObj).trimEnd();
     const bodyClean = input.body.trim();
@@ -598,6 +736,13 @@ export class FragmentStore {
         status: "open",
         used_in: [],
         order,
+        anchor_text: input.anchorText?.trim() ?? "",
+        anchor_occurrence:
+          input.anchorText?.trim() &&
+          input.anchorOccurrence &&
+          input.anchorOccurrence > 1
+            ? input.anchorOccurrence
+            : null,
       },
       body: bodyClean,
       mtime: file.stat.mtime,
@@ -684,6 +829,17 @@ export class FragmentStore {
       if (patch.order !== undefined) {
         fm.order = patch.order;
       }
+      if (patch.anchor_text !== undefined) {
+        if (patch.anchor_text.trim()) fm.anchor_text = patch.anchor_text.trim();
+        else delete fm.anchor_text;
+      }
+      if (patch.anchor_occurrence !== undefined) {
+        if (patch.anchor_occurrence && patch.anchor_occurrence > 1) {
+          fm.anchor_occurrence = patch.anchor_occurrence;
+        } else {
+          delete fm.anchor_occurrence;
+        }
+      }
     });
 
     const existing = this.fragments.get(path);
@@ -706,6 +862,15 @@ export class FragmentStore {
         existing.meta.used_in = uniqueStrings(patch.used_in);
       }
       if (patch.order !== undefined) existing.meta.order = patch.order;
+      if (patch.anchor_text !== undefined) {
+        existing.meta.anchor_text = patch.anchor_text.trim();
+      }
+      if (patch.anchor_occurrence !== undefined) {
+        existing.meta.anchor_occurrence =
+          patch.anchor_occurrence && patch.anchor_occurrence > 1
+            ? patch.anchor_occurrence
+            : null;
+      }
       this.scheduleEmit();
     }
   }

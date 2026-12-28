@@ -1,36 +1,77 @@
 import { App, Editor, MarkdownView, TFile } from "obsidian";
-import { computeBlockAnchor, findNearestHeading } from "./blocks";
+import {
+  computeBlockAnchor,
+  computeSelectionOccurrence,
+  findBlockIdLine,
+  findBlockLineRange,
+  findInlineAnchorRange,
+  findNearestHeading,
+  formatAnchorQuotePreview,
+} from "./blocks";
 import { parseWikilink } from "./wikilinks";
 import type { FragmentStore } from "../store/fragmentStore";
 
 export interface CreatedAnchorResult {
   /** Wikilink pointing to the anchored block or heading, e.g. "[[My Essay#^p7k2m9]]" */
   targetLink: string;
-  /** Short readable snippet of the anchored block */
+  /** Short readable snippet of the anchored block or selection */
   snippet: string;
   /** 0-based anchored line number */
   line: number;
+  /** Selected word/sentence inside the block, or empty string for whole-block anchor */
+  anchorText: string;
+  /** 1-based occurrence index when anchorText repeats in the block (null if 1 or unused) */
+  anchorOccurrence: number | null;
 }
 
 /**
- * Ensure the block (or heading) under the cursor in `editor` has a stable Obsidian anchor
+ * Ensure the block (or heading) under the cursor/selection in `editor` has a stable Obsidian anchor
  * (reusing an existing ^blockId or inserting a new one on paragraphs/list items/quotes,
- * or linking directly to a heading).
+ * or linking directly to a heading). If text is selected within the block, also captures
+ * `anchorText` (and occurrence index) so margin highlights attach to the exact word/sentence.
  */
 export function anchorCurrentEditorBlock(
   editor: Editor,
   file: TFile,
   store: FragmentStore
 ): CreatedAnchorResult | null {
-  const cursor = editor.getCursor();
+  const from = editor.getCursor("from");
+  const to = editor.getCursor("to");
+  const hasSelection = from.line !== to.line || from.ch !== to.ch;
+  const rawSelection = hasSelection ? editor.getSelection() : "";
+
   const totalLines = editor.lineCount();
   const lines: string[] = [];
   for (let i = 0; i < totalLines; i++) {
     lines.push(editor.getLine(i));
   }
 
-  const anchor = computeBlockAnchor(lines, cursor.line);
+  const anchor = computeBlockAnchor(lines, from.line);
   if (!anchor) return null;
+
+  // Capture inline word/sentence selection if it lives cleanly inside this block
+  let anchorText = "";
+  let anchorOccurrence: number | null = null;
+  if (hasSelection && rawSelection.trim().length > 0) {
+    const blockRange = findBlockLineRange(lines, anchor.anchorLine);
+    if (from.line >= blockRange.startLine && to.line <= blockRange.endLine) {
+      // Trim only accidental leading/trailing whitespace while adjusting start offset
+      const leadTrim = rawSelection.length - rawSelection.trimStart().length;
+      const trimmedSel = rawSelection.trim();
+      if (trimmedSel.length > 0 && trimmedSel.length <= 500) {
+        anchorText = trimmedSel;
+        const occ = computeSelectionOccurrence(
+          lines,
+          blockRange.startLine,
+          blockRange.endLine,
+          from.line,
+          from.ch + leadTrim,
+          trimmedSel
+        );
+        anchorOccurrence = occ > 1 ? occ : null;
+      }
+    }
+  }
 
   if (anchor.kind === "block" && anchor.needsInsert) {
     const existingLine = editor.getLine(anchor.anchorLine);
@@ -48,8 +89,10 @@ export function anchorCurrentEditorBlock(
 
   return {
     targetLink,
-    snippet: anchor.snippet,
+    snippet: anchorText ? formatAnchorQuotePreview(anchorText) : anchor.snippet,
     line: anchor.anchorLine,
+    anchorText,
+    anchorOccurrence,
   };
 }
 
@@ -81,7 +124,9 @@ export function buildSelectionSourceLink(
 export async function jumpToWikilink(
   app: App,
   rawLink: string,
-  fromPath: string
+  fromPath: string,
+  anchorText?: string,
+  anchorOccurrence?: number | null
 ): Promise<boolean> {
   const parsed = parseWikilink(rawLink);
   if (!parsed) return false;
@@ -110,51 +155,77 @@ export async function jumpToWikilink(
   const view = targetLeaf.view;
   if (!(view instanceof MarkdownView)) return true;
 
-  // Resolve target line if subpath exists
+  // Always resolve against live editor lines FIRST so edits never jump to stale lines
+  const editor = view.editor;
+  const totalLines = editor.lineCount();
+  const lines: string[] = [];
+  for (let i = 0; i < totalLines; i++) {
+    lines.push(editor.getLine(i));
+  }
+
   let line: number | null = null;
-  const cache = app.metadataCache.getFileCache(targetFile);
-  if (parsed.blockId && cache?.blocks) {
-    const block = cache.blocks[parsed.blockId.toLowerCase()];
-    if (block) line = block.position.start.line;
-  } else if (parsed.heading && cache?.headings) {
+  if (parsed.blockId) {
+    const liveIdx = findBlockIdLine(lines, parsed.blockId);
+    if (liveIdx !== -1) line = liveIdx;
+  } else if (parsed.heading) {
     const targetH = parsed.heading.trim().toLowerCase();
-    const heading = cache.headings.find(
-      (h) => h.heading.trim().toLowerCase() === targetH
-    );
-    if (heading) line = heading.position.start.line;
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^#{1,6}\s+(.+?)(?:\s+#+)?\s*$/);
+      if (m && m[1].trim().toLowerCase() === targetH) {
+        line = i;
+        break;
+      }
+    }
+  }
+
+  // Fallback to metadataCache if needed
+  if (line === null) {
+    const cache = app.metadataCache.getFileCache(targetFile);
+    if (parsed.blockId && cache?.blocks) {
+      const block = cache.blocks[parsed.blockId.toLowerCase()];
+      if (block) line = block.position.start.line;
+    } else if (parsed.heading && cache?.headings) {
+      const targetH = parsed.heading.trim().toLowerCase();
+      const heading = cache.headings.find(
+        (h) => h.heading.trim().toLowerCase() === targetH
+      );
+      if (heading) line = heading.position.start.line;
+    }
   }
 
   if (line !== null) {
-    const editor = view.editor;
-    const clampedLine = Math.max(0, Math.min(line, Math.max(0, editor.lineCount() - 1)));
-    const lineText = editor.getLine(clampedLine) ?? "";
-    editor.setCursor({ line: clampedLine, ch: 0 });
-    editor.scrollIntoView(
-      {
-        from: { line: clampedLine, ch: 0 },
-        to: { line: clampedLine, ch: lineText.length },
-      },
-      true
-    );
+    const clampedLine = Math.max(0, Math.min(line, Math.max(0, totalLines - 1)));
+    let selFrom = { line: clampedLine, ch: 0 };
+    let selTo = { line: clampedLine, ch: (lines[clampedLine] ?? "").length };
 
-    // Subtle visual flash on the target line via CodeMirror DOM if available
-    const cmDom = (editor as unknown as { cm?: { dom?: HTMLElement; lineBlockAt?: (pos: number) => unknown } }).cm;
-    if (cmDom?.dom) {
-      editor.setSelection(
-        { line: clampedLine, ch: 0 },
-        { line: clampedLine, ch: lineText.length }
+    if (anchorText) {
+      const blockRange = findBlockLineRange(lines, clampedLine);
+      const inline = findInlineAnchorRange(
+        lines,
+        blockRange.startLine,
+        blockRange.endLine,
+        anchorText,
+        anchorOccurrence
       );
-      window.setTimeout(() => {
-        // Collapse selection back to start of line after a brief beat so user sees where they landed
-        try {
-          if (view.editor === editor) {
-            editor.setCursor({ line: clampedLine, ch: 0 });
-          }
-        } catch {
-          // ignore if editor closed
-        }
-      }, 900);
+      if (inline) {
+        selFrom = { line: inline.fromLine, ch: inline.fromCh };
+        selTo = { line: inline.toLine, ch: inline.toCh };
+      }
     }
+
+    editor.setCursor(selFrom);
+    editor.scrollIntoView({ from: selFrom, to: selTo }, true);
+    editor.setSelection(selFrom, selTo);
+
+    window.setTimeout(() => {
+      try {
+        if (view.editor === editor) {
+          editor.setCursor(selFrom);
+        }
+      } catch {
+        // ignore if editor closed
+      }
+    }, 950);
   }
 
   return true;

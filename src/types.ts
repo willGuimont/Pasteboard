@@ -15,6 +15,8 @@ export interface PasteboardSettings {
   filenameStyle: "date-slug" | "timestamp-slug";
   /** Show subtle margin indicators inside the Markdown editor */
   showEditorMarginIndicators: boolean;
+  /** Show a floating margin icon near selected text to quickly add a margin note */
+  showSelectionMarginButton: boolean;
   /** Highlight margin cards near the active cursor/section in the editor */
   highlightNearbyMarginCards: boolean;
   /** Format appended when using "Insert with source" */
@@ -31,6 +33,7 @@ export const DEFAULT_SETTINGS: PasteboardSettings = {
   customAttachmentsFolder: "Pasteboard/assets",
   filenameStyle: "date-slug",
   showEditorMarginIndicators: true,
+  showSelectionMarginButton: true,
   highlightNearbyMarginCards: true,
   citationTemplate: " — {{source}}",
   savedShelves: [],
@@ -62,6 +65,10 @@ export interface FragmentMetadata {
   status: FragmentStatus;
   used_in: string[];
   order: number;
+  /** Optional word/sentence/phrase highlighted within an anchored block */
+  anchor_text: string;
+  /** 1-based occurrence index when anchor_text appears multiple times in the block */
+  anchor_occurrence: number | null;
 }
 
 export interface FragmentRecord {
@@ -77,6 +84,13 @@ export interface FragmentRecord {
   mtime: number;
 }
 
+export interface InlineTextRange {
+  fromLine: number;
+  fromCh: number;
+  toLine: number;
+  toCh: number;
+}
+
 export interface ResolvedAnchorInfo {
   /** Original target wikilink string */
   rawTarget: string;
@@ -86,6 +100,10 @@ export interface ResolvedAnchorInfo {
   kind: "block" | "heading" | "note";
   /** Line number in the target note (0-based), or null if whole-note or broken */
   line: number | null;
+  /** Exact inline word/sentence range inside the block, if anchored to a selection and still present */
+  inlineRange: InlineTextRange | null;
+  /** Original anchored selection text, if any */
+  anchorText: string;
   /** Whether a specific block/heading anchor could not be resolved in the target file */
   isBroken: boolean;
   /** Human-readable preview text for the anchor badge */
@@ -101,6 +119,8 @@ export interface CreateFragmentInput {
   shelves?: string[];
   order?: number;
   titleHint?: string;
+  anchorText?: string;
+  anchorOccurrence?: number | null;
 }
 
 export interface UpdateFragmentMetaPatch {
@@ -112,4 +132,6 @@ export interface UpdateFragmentMetaPatch {
   status?: FragmentStatus;
   used_in?: string[];
   order?: number;
+  anchor_text?: string;
+  anchor_occurrence?: number | null;
 }

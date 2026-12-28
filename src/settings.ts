@@ -105,13 +105,28 @@ export class PasteboardSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Show margin indicators in editor")
       .setDesc(
-        "Display a subtle clickable ¶ marker at the end of paragraphs or headings that have margin notes."
+        "Display a subtle clickable ¶ marker and highlight on paragraphs, headings, or selections that have margin notes."
       )
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.showEditorMarginIndicators)
           .onChange(async (value) => {
             this.plugin.settings.showEditorMarginIndicators = value;
+            await this.plugin.saveSettings();
+            this.plugin.refreshEditorIndicators();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Show quick margin icon on text selection")
+      .setDesc(
+        "Display a small floating ¶ button near selected text so you can add a margin note in one click."
+      )
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.showSelectionMarginButton)
+          .onChange(async (value) => {
+            this.plugin.settings.showSelectionMarginButton = value;
             await this.plugin.saveSettings();
             this.plugin.refreshEditorIndicators();
           })

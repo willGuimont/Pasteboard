@@ -65,6 +65,17 @@ export default class PasteboardPlugin extends Plugin {
           const view = this.getExistingView();
           view?.setActiveEditorLine(filePath, line);
         },
+        onCreateMarginFromSelection: (noteFile) => {
+          const leaves = this.app.workspace.getLeavesOfType("markdown");
+          const match = leaves.find(
+            (leaf) =>
+              leaf.view instanceof MarkdownView &&
+              leaf.view.file?.path === noteFile.path
+          );
+          if (match && match.view instanceof MarkdownView) {
+            void this.createMarginNoteForEditor(match.view.editor, noteFile);
+          }
+        },
       })
     );
 
@@ -206,7 +217,7 @@ export default class PasteboardPlugin extends Plugin {
 
     this.addCommand({
       id: "add-margin-note",
-      name: "Add margin note to current block",
+      name: "Add margin note to selection or block",
       editorCallback: (editor, ctx) => {
         if (!ctx.file) return;
         void this.createMarginNoteForEditor(editor, ctx.file);
@@ -256,16 +267,21 @@ export default class PasteboardPlugin extends Plugin {
 
         menu.addSeparator();
 
+        const sel = editor.getSelection().trim();
+
         menu.addItem((item) =>
           item
-            .setTitle("Pasteboard: Add margin note to block")
-            .setIcon("pilcrow")
+            .setTitle(
+              sel
+                ? "Pasteboard: Add margin note to selection"
+                : "Pasteboard: Add margin note to block"
+            )
+            .setIcon(sel ? "highlighter" : "pilcrow")
             .onClick(() => {
               void this.createMarginNoteForEditor(editor, file);
             })
         );
 
-        const sel = editor.getSelection().trim();
         if (sel) {
           menu.addItem((item) =>
             item
@@ -332,6 +348,8 @@ export default class PasteboardPlugin extends Plugin {
       body: "",
       targets: [anchored.targetLink],
       titleHint: anchored.snippet,
+      anchorText: anchored.anchorText,
+      anchorOccurrence: anchored.anchorOccurrence,
     });
 
     const view = await this.activateView();

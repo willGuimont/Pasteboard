@@ -759,7 +759,13 @@
   display: flex;
 }
 
-/* ---------- Editor Inline Margin Badge (CodeMirror 6) ---------- */
+/* ---------- Editor Inline Margin Highlight & Badge (CodeMirror 6) ---------- */
+
+.pb-editor-margin-highlight {
+  background: color-mix(in srgb, var(--interactive-accent) 13%, transparent);
+  border-bottom: 1.5px dotted color-mix(in srgb, var(--interactive-accent) 65%, transparent);
+  border-radius: 2px;
+}
 
 .pb-editor-margin-badge {
   display: inline-flex;
@@ -782,10 +788,53 @@
   transition: background-color 120ms ease, transform 120ms ease;
 }
 
+.pb-editor-margin-badge.is-inline {
+  margin-left: 3px;
+  margin-right: 2px;
+  height: 15px;
+  padding: 0 4px;
+  font-size: 10px;
+  vertical-align: super;
+}
+
 .pb-editor-margin-badge:hover {
   background: var(--interactive-accent);
   color: var(--text-on-accent);
   transform: translateY(-0.5px);
+}
+
+/* ---------- Floating Selection Margin Button ---------- */
+
+.pb-selection-float-btn {
+  position: fixed;
+  z-index: 45;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-accent);
+  font-family: var(--font-interface);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
+  transition: background-color 120ms ease, color 120ms ease, transform 100ms ease;
+}
+
+.pb-selection-float-btn:hover {
+  background: var(--interactive-accent);
+  border-color: var(--interactive-accent);
+  color: var(--text-on-accent);
+  transform: translateY(-1px);
+}
+
+.pb-selection-float-btn.is-hidden {
+  display: none;
 }
 
 /* ---------- Modals ---------- */

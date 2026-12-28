@@ -157,6 +157,8 @@ export function renderFragmentCard(
       iconSpan,
       anchor.isBroken
         ? "alert-triangle"
+        : anchor.inlineRange
+        ? "highlighter"
         : anchor.kind === "heading"
         ? "hash"
         : "pilcrow"
@@ -171,7 +173,13 @@ export function renderFragmentCard(
       if (anchor.isBroken) {
         await reanchorToCurrentBlock(fragment, anchor.rawTarget, cb);
       } else {
-        const ok = await jumpToWikilink(cb.app, anchor.rawTarget, fragment.path);
+        const ok = await jumpToWikilink(
+          cb.app,
+          anchor.rawTarget,
+          fragment.path,
+          fragment.meta.anchor_text,
+          fragment.meta.anchor_occurrence
+        );
         if (!ok) new Notice("Could not locate anchored block.");
       }
     });
@@ -179,6 +187,8 @@ export function renderFragmentCard(
 
   // Action buttons on right
   const actions = header.createDiv({ cls: "pb-card-actions" });
+
+  let commitInlineEdit: (() => Promise<void>) | null = null;
 
   const editBtn = actions.createEl("button", {
     cls: "pb-icon-btn",
@@ -188,9 +198,21 @@ export function renderFragmentCard(
     },
   });
   setIcon(editBtn, opts.isEditing ? "check" : "pencil");
+  editBtn.addEventListener("mousedown", (e) => {
+    // Prevent textarea blur from racing with clicking the Done button
+    if (opts.isEditing) e.preventDefault();
+  });
   editBtn.addEventListener("click", (e) => {
     e.stopPropagation();
-    opts.onRequestEdit(opts.isEditing ? null : fragment.path);
+    if (opts.isEditing) {
+      if (commitInlineEdit) {
+        void commitInlineEdit();
+      } else {
+        opts.onRequestEdit(null);
+      }
+    } else {
+      opts.onRequestEdit(fragment.path);
+    }
   });
 
   if (!opts.isEditing) {
@@ -235,7 +257,12 @@ export function renderFragmentCard(
   const bodyContainer = card.createDiv({ cls: "pb-card-body" });
 
   if (opts.isEditing) {
-    renderInlineEditor(bodyContainer, fragment, opts.onRequestEdit, cb);
+    commitInlineEdit = renderInlineEditor(
+      bodyContainer,
+      fragment,
+      opts.onRequestEdit,
+      cb
+    );
   } else {
     renderMarkdownPreview(bodyContainer, fragment, opts.onRequestEdit, cb);
   }
@@ -329,7 +356,7 @@ function renderInlineEditor(
   fragment: FragmentRecord,
   onRequestEdit: (path: string | null) => void,
   cb: FragmentCardCallbacks
-): void {
+): () => Promise<void> {
   const editorWrap = container.createDiv({ cls: "pb-inline-editor" });
   const textarea = editorWrap.createEl("textarea", {
     cls: "pb-inline-textarea",
@@ -340,6 +367,7 @@ function renderInlineEditor(
   });
   textarea.value = fragment.body;
 
+  const mountedAt = Date.now();
   const autoResize = () => {
     textarea.style.height = "auto";
     textarea.style.height = `${Math.max(68, Math.min(textarea.scrollHeight + 4, 380))}px`;
@@ -348,12 +376,12 @@ function renderInlineEditor(
   let saved = false;
   const commit = async (closeAfter: boolean) => {
     if (saved && closeAfter) return;
+    if (closeAfter) saved = true;
     const nextVal = textarea.value.trim();
     if (nextVal !== fragment.body) {
       await cb.store.updateBody(fragment.path, nextVal);
     }
     if (closeAfter) {
-      saved = true;
       onRequestEdit(null);
     }
   };
@@ -398,9 +426,12 @@ function renderInlineEditor(
   });
 
   textarea.addEventListener("blur", () => {
-    // Small timeout lets clicks on the Done button resolve cleanly
+    // Ignore transient blurs while context menu / command palette finishes closing
+    if (!textarea.isConnected || Date.now() - mountedAt < 280) {
+      return;
+    }
     window.setTimeout(() => {
-      if (!saved && document.activeElement !== textarea) {
+      if (!saved && textarea.isConnected && document.activeElement !== textarea) {
         void commit(true);
       }
     }, 120);
@@ -409,11 +440,18 @@ function renderInlineEditor(
   const hintRow = editorWrap.createDiv({ cls: "pb-editor-hint" });
   hintRow.createSpan({ text: "Markdown · Paste image supported · Cmd+Enter to save" });
 
-  window.requestAnimationFrame(() => {
+  const focusEditor = () => {
+    if (!textarea.isConnected || saved) return;
     autoResize();
-    textarea.focus();
+    textarea.focus({ preventScroll: false });
     textarea.setSelectionRange(textarea.value.length, textarea.value.length);
-  });
+  };
+
+  window.requestAnimationFrame(focusEditor);
+  // Re-assert focus once after Obsidian's context menu / command palette finishes closing
+  window.setTimeout(focusEditor, 90);
+
+  return () => commit(true);
 }
 
 function renderProvenanceFooter(
@@ -577,7 +615,12 @@ async function reanchorToCurrentBlock(
     }
   }
 
-  new Notice(`Anchored to "${result.snippet}"`);
+  await cb.store.updateMeta(fragment.path, {
+    anchor_text: result.anchorText,
+    anchor_occurrence: result.anchorOccurrence,
+  });
+
+  new Notice(`Anchored to ${result.snippet}`);
 }
 
 function openCardMenu(
@@ -624,7 +667,7 @@ function openCardMenu(
 
   menu.addItem((item) =>
     item
-      .setTitle("Anchor to current block in note")
+      .setTitle("Anchor to selection or block in note")
       .setIcon("pilcrow")
       .onClick(() =>
         void reanchorToCurrentBlock(fragment, anchor?.rawTarget ?? null, cb)
@@ -634,13 +677,17 @@ function openCardMenu(
   if (anchor && anchor.kind !== "note") {
     menu.addItem((item) =>
       item
-        .setTitle("Detach from block (keep on note pasteboard)")
+        .setTitle("Detach anchor (keep on note pasteboard)")
         .setIcon("unlink")
         .onClick(async () => {
           const preferred = cb.getPreferredNoteFile();
           if (!preferred) return;
           const wholeNoteLink = cb.store.makeWikilinkToFile(preferred);
           await cb.store.replaceTarget(fragment.path, anchor.rawTarget, wholeNoteLink);
+          await cb.store.updateMeta(fragment.path, {
+            anchor_text: "",
+            anchor_occurrence: null,
+          });
         })
     );
   }

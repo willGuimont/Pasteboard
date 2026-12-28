@@ -55,6 +55,7 @@ export class PasteboardView extends ItemView {
   private highlightTimer: number | null = null;
   private dragDepth = 0;
   private lastPasteHandledAt = 0;
+  private pendingRenderAfterEdit = false;
 
   // Persistent DOM containers so search input doesn't lose focus on re-render
   private rootEl!: HTMLElement;
@@ -123,6 +124,11 @@ export class PasteboardView extends ItemView {
     );
 
     this.unsubscribeStore = this.store.onChange(() => {
+      // Do not destroy an active inline textarea while the user is typing
+      if (this.isInlineEditorMounted()) {
+        this.pendingRenderAfterEdit = true;
+        return;
+      }
       this.render();
     });
 
@@ -172,6 +178,24 @@ export class PasteboardView extends ItemView {
     return this.activeNoteFile;
   }
 
+  private isInlineEditorMounted(): boolean {
+    if (!this.editingFragmentPath) return false;
+    const activeTextarea = this.listEl.querySelector<HTMLTextAreaElement>(
+      `.pb-card.is-editing[data-fragment-path="${CSS.escape(this.editingFragmentPath)}"] textarea`
+    );
+    return Boolean(activeTextarea && activeTextarea.isConnected);
+  }
+
+  private setEditingFragmentPath(path: string | null): void {
+    this.editingFragmentPath = path;
+    if (path === null && this.pendingRenderAfterEdit) {
+      this.pendingRenderAfterEdit = false;
+      this.render();
+      return;
+    }
+    this.renderListOnly();
+  }
+
   /**
    * Switch view to follow/display a specific note and immediately open a fragment for editing.
    */
@@ -184,9 +208,23 @@ export class PasteboardView extends ItemView {
       this.activeNoteFile = targetNote;
       await this.store.warmNoteLines(targetNote);
     }
+    this.pendingRenderAfterEdit = false;
     this.editingFragmentPath = fragmentPath;
     this.render();
     this.scrollCardIntoView(fragmentPath);
+
+    // Ensure the newly rendered inline editor gets keyboard focus cleanly
+    const focusTextarea = () => {
+      const textarea = this.listEl.querySelector<HTMLTextAreaElement>(
+        `.pb-card.is-editing[data-fragment-path="${CSS.escape(fragmentPath)}"] textarea`
+      );
+      if (textarea && textarea.isConnected) {
+        textarea.focus({ preventScroll: false });
+        textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+      }
+    };
+    window.requestAnimationFrame(focusTextarea);
+    window.setTimeout(focusTextarea, 110);
   }
 
   /**
@@ -865,6 +903,8 @@ export class PasteboardView extends ItemView {
           body: "",
           targets: [anchored.targetLink],
           titleHint: anchored.snippet,
+          anchorText: anchored.anchorText,
+          anchorOccurrence: anchored.anchorOccurrence,
         });
         await this.focusAndEditFragment(frag.path, mdView.file);
       });
@@ -882,9 +922,7 @@ export class PasteboardView extends ItemView {
         targets: ctx.targets,
         shelves: ctx.shelves,
       });
-      this.editingFragmentPath = frag.path;
-      this.render();
-      this.scrollCardIntoView(frag.path);
+      await this.focusAndEditFragment(frag.path);
     });
 
     const pasteBtn = actions.createEl("button", {
@@ -1060,8 +1098,7 @@ export class PasteboardView extends ItemView {
             allowReorder: false,
             showContextBadges: false,
             onRequestEdit: (p) => {
-              this.editingFragmentPath = p;
-              this.renderListOnly();
+              this.setEditingFragmentPath(p);
             },
           },
           baseCallbacks
@@ -1101,8 +1138,7 @@ export class PasteboardView extends ItemView {
             allowReorder: true,
             showContextBadges: false,
             onRequestEdit: (p) => {
-              this.editingFragmentPath = p;
-              this.renderListOnly();
+              this.setEditingFragmentPath(p);
             },
           },
           reorderCb
@@ -1153,8 +1189,7 @@ export class PasteboardView extends ItemView {
             allowReorder,
             showContextBadges,
             onRequestEdit: (p) => {
-              this.editingFragmentPath = p;
-              this.renderListOnly();
+              this.setEditingFragmentPath(p);
             },
           },
           reorderCb
@@ -1177,6 +1212,8 @@ export class PasteboardView extends ItemView {
           },
           kind: "note",
           line: null,
+          inlineRange: null,
+          anchorText: "",
           isBroken: false,
           previewText: "",
         },
@@ -1213,8 +1250,7 @@ export class PasteboardView extends ItemView {
             allowReorder: false,
             showContextBadges,
             onRequestEdit: (p) => {
-              this.editingFragmentPath = p;
-              this.renderListOnly();
+              this.setEditingFragmentPath(p);
             },
           },
           baseCallbacks
