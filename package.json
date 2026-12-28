@@ -1,0 +1,30 @@
+{
+  "name": "obsidian-pasteboard",
+  "version": "0.1.0",
+  "description": "A persistent, Markdown-backed pasteboard and living margin for essays, reviews, and research in Obsidian.",
+  "main": "main.js",
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+    "typecheck": "tsc -noEmit -skipLibCheck",
+    "test": "vitest run"
+  },
+  "keywords": [
+    "obsidian",
+    "obsidian-plugin",
+    "pasteboard",
+    "margin",
+    "clipboard",
+    "writing"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@codemirror/state": "^6.5.2",
+    "@codemirror/view": "^6.36.5",
+    "@types/node": "^22.13.0",
+    "esbuild": "^0.25.0",
+    "obsidian": "latest",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.7"
+  }
+}

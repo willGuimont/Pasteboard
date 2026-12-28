@@ -1,0 +1,9 @@
+{
+  "id": "pasteboard",
+  "name": "Pasteboard",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "A persistent, Markdown-backed pasteboard and living margin for gathering quotes, images, ideas, and anchored comments beside your notes.",
+  "author": "William",
+  "isDesktopOnly": false
+}

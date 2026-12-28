@@ -1,0 +1,1082 @@
+import {
+  ItemView,
+  MarkdownView,
+  Notice,
+  TFile,
+  WorkspaceLeaf,
+  setIcon,
+} from "obsidian";
+import type {
+  FragmentRecord,
+  PasteboardSettings,
+  PasteboardViewMode,
+} from "../types";
+import type { FragmentStore, NoteFragmentEntry } from "../store/fragmentStore";
+import { extractClipFromPayload } from "../utils/provenance";
+import {
+  anchorCurrentEditorBlock,
+  buildSelectionSourceLink,
+  getPreferredMarkdownView,
+  isEmbeddableExtension,
+} from "../utils/anchorNav";
+import {
+  CARD_DRAG_MIME,
+  FragmentCardCallbacks,
+  renderFragmentCard,
+} from "./fragmentCard";
+import { NewShelfModal, NoteSuggestModal } from "./modals";
+
+export const PASTEBOARD_VIEW_TYPE = "pasteboard-view";
+
+export interface CaptureContext {
+  targets: string[];
+  shelves: string[];
+  label: string;
+}
+
+export class PasteboardView extends ItemView {
+  private store: FragmentStore;
+  private getSettings: () => PasteboardSettings;
+  private onAddSavedShelf: (name: string) => Promise<void>;
+
+  private mode: PasteboardViewMode = "note";
+  private activeNoteFile: TFile | null = null;
+  private isPinned = false;
+  private selectedShelf = "";
+  private searchQuery = "";
+  private showSearch = false;
+  private showDone = false;
+  private editingFragmentPath: string | null = null;
+  private highlightedFragmentPath: string | null = null;
+  private activeEditorFilePath: string | null = null;
+  private activeEditorLine: number | null = null;
+
+  private unsubscribeStore: (() => void) | null = null;
+  private highlightTimer: number | null = null;
+  private dragDepth = 0;
+
+  // Persistent DOM containers so search input doesn't lose focus on re-render
+  private rootEl!: HTMLElement;
+  private headerEl!: HTMLElement;
+  private searchBarEl!: HTMLElement;
+  private searchInputEl!: HTMLInputElement;
+  private listEl!: HTMLElement;
+  private dropOverlayEl!: HTMLElement;
+
+  constructor(
+    leaf: WorkspaceLeaf,
+    store: FragmentStore,
+    getSettings: () => PasteboardSettings,
+    onAddSavedShelf: (name: string) => Promise<void>
+  ) {
+    super(leaf);
+    this.store = store;
+    this.getSettings = getSettings;
+    this.onAddSavedShelf = onAddSavedShelf;
+    this.showDone = getSettings().defaultExpandDone;
+  }
+
+  getViewType(): string {
+    return PASTEBOARD_VIEW_TYPE;
+  }
+
+  getDisplayText(): string {
+    return "Pasteboard";
+  }
+
+  getIcon(): string {
+    return "clipboard-paste";
+  }
+
+  async onOpen(): Promise<void> {
+    this.containerEl.empty();
+    this.rootEl = this.containerEl.createDiv({
+      cls: "pb-view",
+      attr: { tabindex: "0" },
+    });
+
+    this.headerEl = this.rootEl.createDiv({ cls: "pb-header" });
+    this.searchBarEl = this.rootEl.createDiv({ cls: "pb-search-bar is-hidden" });
+    this.buildSearchBar();
+    this.listEl = this.rootEl.createDiv({ cls: "pb-list" });
+    this.dropOverlayEl = this.rootEl.createDiv({ cls: "pb-drop-overlay" });
+    this.dropOverlayEl.createSpan({
+      text: "Drop text, quotes, images, or notes onto Pasteboard",
+    });
+
+    this.setupPasteAndDropHandlers();
+    this.syncActiveFileFromWorkspace();
+
+    this.registerEvent(
+      this.app.workspace.on("active-leaf-change", () => {
+        this.syncActiveFileFromWorkspace();
+      })
+    );
+    this.registerEvent(
+      this.app.workspace.on("file-open", (file) => {
+        if (file && !this.isPinned && !this.store.isFragmentFile(file)) {
+          this.setActiveNoteFile(file);
+        }
+      })
+    );
+
+    this.unsubscribeStore = this.store.onChange(() => {
+      this.render();
+    });
+
+    if (this.activeNoteFile) {
+      await this.store.warmNoteLines(this.activeNoteFile);
+    }
+    this.render();
+  }
+
+  async onClose(): Promise<void> {
+    if (this.unsubscribeStore) {
+      this.unsubscribeStore();
+      this.unsubscribeStore = null;
+    }
+    if (this.highlightTimer !== null) {
+      window.clearTimeout(this.highlightTimer);
+      this.highlightTimer = null;
+    }
+  }
+
+  /**
+   * Determine where newly captured items (paste/drop/clip) should land based on current view state.
+   */
+  getCaptureContext(): CaptureContext {
+    if (this.mode === "note" && this.activeNoteFile) {
+      return {
+        targets: [this.store.makeWikilinkToFile(this.activeNoteFile)],
+        shelves: [],
+        label: this.activeNoteFile.basename,
+      };
+    }
+    if (this.mode === "shelf" && this.selectedShelf) {
+      return {
+        targets: [],
+        shelves: [this.selectedShelf],
+        label: this.selectedShelf,
+      };
+    }
+    return {
+      targets: [],
+      shelves: [],
+      label: "Inbox",
+    };
+  }
+
+  getActiveTargetNote(): TFile | null {
+    return this.activeNoteFile;
+  }
+
+  /**
+   * Switch view to follow/display a specific note and immediately open a fragment for editing.
+   */
+  async focusAndEditFragment(
+    fragmentPath: string,
+    targetNote?: TFile | null
+  ): Promise<void> {
+    if (targetNote) {
+      this.mode = "note";
+      this.activeNoteFile = targetNote;
+      await this.store.warmNoteLines(targetNote);
+    }
+    this.editingFragmentPath = fragmentPath;
+    this.render();
+    this.scrollCardIntoView(fragmentPath);
+  }
+
+  /**
+   * Reveal and briefly pulse a specific fragment card (called when clicking an editor margin marker).
+   */
+  async revealFragmentCard(
+    fragmentPath: string,
+    targetNote?: TFile | null
+  ): Promise<void> {
+    if (targetNote) {
+      this.mode = "note";
+      this.activeNoteFile = targetNote;
+      await this.store.warmNoteLines(targetNote);
+    }
+    this.highlightedFragmentPath = fragmentPath;
+    this.render();
+    this.scrollCardIntoView(fragmentPath);
+
+    if (this.highlightTimer !== null) window.clearTimeout(this.highlightTimer);
+    this.highlightTimer = window.setTimeout(() => {
+      this.highlightedFragmentPath = null;
+      this.render();
+    }, 1800);
+  }
+
+  /**
+   * Called by the CM6 editor extension when the user's cursor moves in an open Markdown editor.
+   */
+  setActiveEditorLine(filePath: string, line: number): void {
+    if (
+      this.activeEditorFilePath === filePath &&
+      this.activeEditorLine === line
+    ) {
+      return;
+    }
+    this.activeEditorFilePath = filePath;
+    this.activeEditorLine = line;
+
+    if (
+      this.mode === "note" &&
+      this.activeNoteFile?.path === filePath &&
+      this.getSettings().highlightNearbyMarginCards &&
+      !this.editingFragmentPath
+    ) {
+      this.updateNearbyCardClasses();
+    }
+  }
+
+  private updateNearbyCardClasses(): void {
+    if (!this.activeNoteFile || this.activeEditorLine === null) return;
+    const group = this.store.getFragmentsForNote(this.activeNoteFile);
+    const nearbyPaths = new Set<string>();
+    for (const entry of group.marginOpen) {
+      if (
+        entry.anchor.line !== null &&
+        Math.abs(entry.anchor.line - this.activeEditorLine) <= 3
+      ) {
+        nearbyPaths.add(entry.fragment.path);
+      }
+    }
+
+    this.listEl.querySelectorAll<HTMLElement>(".pb-card").forEach((el) => {
+      const p = el.getAttribute("data-fragment-path");
+      el.toggleClass("is-nearby", Boolean(p && nearbyPaths.has(p)));
+    });
+  }
+
+  private scrollCardIntoView(fragmentPath: string): void {
+    window.requestAnimationFrame(() => {
+      const card = this.listEl.querySelector<HTMLElement>(
+        `.pb-card[data-fragment-path="${CSS.escape(fragmentPath)}"]`
+      );
+      card?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+  }
+
+  private syncActiveFileFromWorkspace(): void {
+    if (this.isPinned && this.activeNoteFile) {
+      // Ensure pinned file still exists
+      const stillExists = this.app.vault.getAbstractFileByPath(
+        this.activeNoteFile.path
+      );
+      if (stillExists instanceof TFile) return;
+      this.isPinned = false;
+    }
+
+    const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
+    const candidate = mdView?.file ?? this.app.workspace.getActiveFile();
+    if (candidate && !this.store.isFragmentFile(candidate)) {
+      this.setActiveNoteFile(candidate);
+    }
+  }
+
+  private setActiveNoteFile(file: TFile): void {
+    const changed = this.activeNoteFile?.path !== file.path;
+    this.activeNoteFile = file;
+    if (changed) {
+      void this.store.warmNoteLines(file).then(() => {
+        if (this.mode === "note") this.render();
+      });
+      if (this.mode === "note") this.render();
+    }
+  }
+
+  private buildSearchBar(): void {
+    const wrap = this.searchBarEl.createDiv({ cls: "pb-search-input-wrap" });
+    const icon = wrap.createSpan({ cls: "pb-search-icon" });
+    setIcon(icon, "search");
+
+    this.searchInputEl = wrap.createEl("input", {
+      type: "text",
+      cls: "pb-search-input",
+      attr: { placeholder: "Filter fragments, sources, shelves…" },
+    });
+    this.searchInputEl.addEventListener("input", () => {
+      this.searchQuery = this.searchInputEl.value;
+      this.renderListOnly();
+    });
+
+    const clearBtn = wrap.createEl("button", {
+      cls: "pb-icon-btn pb-search-clear",
+      attr: { "aria-label": "Clear search" },
+    });
+    setIcon(clearBtn, "x");
+    clearBtn.addEventListener("click", () => {
+      this.searchQuery = "";
+      this.searchInputEl.value = "";
+      this.showSearch = false;
+      this.searchBarEl.addClass("is-hidden");
+      this.render();
+    });
+  }
+
+  /**
+   * Paste (Cmd+V) and Drag-and-Drop directly onto the Pasteboard sidebar.
+   */
+  private setupPasteAndDropHandlers(): void {
+    this.rootEl.addEventListener("paste", async (e) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "TEXTAREA" ||
+          target.tagName === "INPUT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (!e.clipboardData) return;
+      e.preventDefault();
+      await this.ingestDataTransfer(e.clipboardData, "paste");
+    });
+
+    this.rootEl.addEventListener("dragenter", (e) => {
+      if (e.dataTransfer?.types.includes(CARD_DRAG_MIME)) return;
+      e.preventDefault();
+      this.dragDepth++;
+      this.rootEl.addClass("is-drag-over");
+    });
+
+    this.rootEl.addEventListener("dragover", (e) => {
+      if (e.dataTransfer?.types.includes(CARD_DRAG_MIME)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    });
+
+    this.rootEl.addEventListener("dragleave", (e) => {
+      if (e.dataTransfer?.types.includes(CARD_DRAG_MIME)) return;
+      this.dragDepth = Math.max(0, this.dragDepth - 1);
+      if (this.dragDepth === 0) {
+        this.rootEl.removeClass("is-drag-over");
+      }
+    });
+
+    this.rootEl.addEventListener("drop", async (e) => {
+      this.dragDepth = 0;
+      this.rootEl.removeClass("is-drag-over");
+      if (!e.dataTransfer) return;
+      if (e.dataTransfer.types.includes(CARD_DRAG_MIME)) return;
+      e.preventDefault();
+      await this.ingestDataTransfer(e.dataTransfer, "drop");
+    });
+  }
+
+  /**
+   * Public method for the "Paste clipboard to Pasteboard" button and command.
+   */
+  async pasteFromSystemClipboard(): Promise<void> {
+    const ctx = this.getCaptureContext();
+
+    // Try modern Clipboard API (handles both images and text!)
+    if (navigator.clipboard && typeof navigator.clipboard.read === "function") {
+      try {
+        const clipItems = await navigator.clipboard.read();
+        for (const item of clipItems) {
+          const imgType = item.types.find((t) => t.startsWith("image/"));
+          if (imgType) {
+            const blob = await item.getType(imgType);
+            const ext = imgType.split("/")[1]?.replace("jpeg", "jpg") || "png";
+            const saved = await this.store.saveExternalFile(
+              await blob.arrayBuffer(),
+              `pasteboard-${Date.now()}.${ext}`
+            );
+            let sourceUrl = "";
+            if (item.types.includes("text/html")) {
+              const htmlBlob = await item.getType("text/html");
+              const extracted = extractClipFromPayload("", await htmlBlob.text());
+              sourceUrl = extracted.sourceUrl;
+            }
+            await this.store.createFragment({
+              body: `![[${saved.name}]]`,
+              sourceUrl,
+              targets: ctx.targets,
+              shelves: ctx.shelves,
+              titleHint: saved.basename,
+            });
+            new Notice(`Saved image to Pasteboard (${ctx.label})`);
+            return;
+          }
+        }
+      } catch {
+        // Fallback to readText below
+      }
+    }
+
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text.trim()) {
+        new Notice("Clipboard is empty.");
+        return;
+      }
+      const extracted = extractClipFromPayload(text);
+      await this.store.createFragment({
+        body: extracted.body,
+        sourceUrl: extracted.sourceUrl,
+        sourceContext: extracted.sourceContext,
+        targets: ctx.targets,
+        shelves: ctx.shelves,
+        titleHint: extracted.titleHint,
+      });
+      new Notice(`Pasted to Pasteboard (${ctx.label})`);
+    } catch {
+      new Notice("Focus the Pasteboard pane and press Cmd/Ctrl+V to paste.");
+    }
+  }
+
+  private async ingestDataTransfer(
+    dt: DataTransfer,
+    origin: "paste" | "drop"
+  ): Promise<void> {
+    const ctx = this.getCaptureContext();
+
+    // 1. Dropped/pasted binary files (images, paintings, PDFs from OS/browser)
+    if (dt.files && dt.files.length > 0) {
+      let createdCount = 0;
+      const html = dt.getData("text/html");
+      const htmlClip = html ? extractClipFromPayload("", html) : null;
+
+      for (let i = 0; i < dt.files.length; i++) {
+        const file = dt.files[i];
+        const buf = await file.arrayBuffer();
+        const fallbackExt = file.type.split("/")[1]?.replace("jpeg", "jpg") || "bin";
+        const filename =
+          file.name && file.name !== "image.png"
+            ? file.name
+            : `pasteboard-${Date.now()}-${i + 1}.${fallbackExt}`;
+
+        const saved = await this.store.saveExternalFile(buf, filename);
+        const embed = isEmbeddableExtension(saved.extension)
+          ? `![[${saved.name}]]`
+          : `[[${saved.name}]]`;
+
+        await this.store.createFragment({
+          body: embed,
+          sourceUrl: htmlClip?.sourceUrl || "",
+          sourceContext:
+            htmlClip?.sourceContext ||
+            (origin === "drop" ? `Dropped file: ${file.name}` : "Pasted image"),
+          targets: ctx.targets,
+          shelves: ctx.shelves,
+          titleHint: saved.basename,
+        });
+        createdCount++;
+      }
+
+      if (createdCount > 0) {
+        new Notice(
+          createdCount === 1
+            ? `Added file to Pasteboard (${ctx.label})`
+            : `Added ${createdCount} files to Pasteboard (${ctx.label})`
+        );
+        return;
+      }
+    }
+
+    const plain = dt.getData("text/plain") || "";
+    const html = dt.getData("text/html") || "";
+    const uriList = dt.getData("text/uri-list") || "";
+
+    // 2. Dragged internal Obsidian file (from File Explorer or tab header)
+    const obsidianUri = (uriList || plain).trim();
+    if (obsidianUri.startsWith("obsidian://open")) {
+      const vaultFile = this.resolveObsidianUriToFile(obsidianUri);
+      if (vaultFile) {
+        const embed = isEmbeddableExtension(vaultFile.extension)
+          ? `![[${vaultFile.name}]]`
+          : this.store.makeWikilinkToFile(vaultFile);
+        const sourceLink = this.store.makeWikilinkToFile(vaultFile);
+        await this.store.createFragment({
+          body: embed,
+          source: sourceLink,
+          targets: ctx.targets,
+          shelves: ctx.shelves,
+          titleHint: vaultFile.basename,
+        });
+        new Notice(`Added ${vaultFile.basename} to Pasteboard (${ctx.label})`);
+        return;
+      }
+    }
+
+    // 3. Text / HTML / URL drop or paste
+    const rawText = plain || uriList;
+    if (!rawText.trim() && !html.trim()) return;
+
+    const extracted = extractClipFromPayload(rawText, html);
+    if (!extracted.body.trim()) return;
+
+    // If dragged directly from an open Obsidian Markdown editor, capture internal source automatically!
+    let internalSource = "";
+    const activeMd = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (activeMd?.file && !this.store.isFragmentFile(activeMd.file)) {
+      const sel = activeMd.editor.getSelection().trim();
+      if (sel && sel === rawText.trim()) {
+        internalSource = buildSelectionSourceLink(
+          activeMd.editor,
+          activeMd.file,
+          this.store
+        );
+      }
+    }
+
+    await this.store.createFragment({
+      body: extracted.body,
+      source: internalSource,
+      sourceUrl: extracted.sourceUrl,
+      sourceContext: extracted.sourceContext,
+      targets: ctx.targets,
+      shelves: ctx.shelves,
+      titleHint: extracted.titleHint,
+    });
+
+    new Notice(`Added to Pasteboard (${ctx.label})`);
+  }
+
+  private resolveObsidianUriToFile(uri: string): TFile | null {
+    try {
+      const parsed = new URL(uri);
+      const fileParam = parsed.searchParams.get("file");
+      if (!fileParam) return null;
+      const decoded = decodeURIComponent(fileParam);
+      const exact = this.app.vault.getAbstractFileByPath(decoded);
+      if (exact instanceof TFile) return exact;
+      const withMd = this.app.vault.getAbstractFileByPath(`${decoded}.md`);
+      if (withMd instanceof TFile) return withMd;
+      return this.app.metadataCache.getFirstLinkpathDest(decoded, "");
+    } catch {
+      return null;
+    }
+  }
+
+  render(): void {
+    this.renderHeader();
+    this.renderListOnly();
+  }
+
+  private renderHeader(): void {
+    this.headerEl.empty();
+
+    // Row 1: Mode switcher tabs
+    const tabsRow = this.headerEl.createDiv({ cls: "pb-mode-tabs" });
+    const inboxCount = this.store.getInboxFragments().open.length;
+
+    const tabs: Array<{ id: PasteboardViewMode; label: string; badge?: number }> = [
+      { id: "note", label: "Note" },
+      { id: "inbox", label: "Inbox", badge: inboxCount > 0 ? inboxCount : undefined },
+      { id: "shelf", label: "Shelves" },
+      { id: "all", label: "All" },
+    ];
+
+    for (const tab of tabs) {
+      const btn = tabsRow.createEl("button", {
+        cls: `pb-mode-tab ${this.mode === tab.id ? "is-active" : ""}`,
+      });
+      btn.createSpan({ text: tab.label });
+      if (tab.badge !== undefined) {
+        btn.createSpan({ cls: "pb-tab-badge", text: String(tab.badge) });
+      }
+      btn.addEventListener("click", () => {
+        this.mode = tab.id;
+        if (this.mode === "shelf" && !this.selectedShelf) {
+          const shelves = this.store.getAllShelves();
+          this.selectedShelf = shelves[0] ?? "";
+        }
+        this.render();
+      });
+    }
+
+    // Row 2: Active context bar + quick actions
+    const ctxRow = this.headerEl.createDiv({ cls: "pb-context-bar" });
+    const ctxLeft = ctxRow.createDiv({ cls: "pb-context-left" });
+
+    if (this.mode === "note") {
+      const noteBtn = ctxLeft.createEl("button", {
+        cls: "pb-context-title-btn",
+        text: this.activeNoteFile ? this.activeNoteFile.basename : "No active note",
+        attr: { title: "Click to choose a different note" },
+      });
+      noteBtn.addEventListener("click", () => {
+        new NoteSuggestModal(
+          this.app,
+          this.store,
+          "Show pasteboard for note…",
+          (file) => {
+            this.isPinned = true;
+            this.setActiveNoteFile(file);
+            this.render();
+          }
+        ).open();
+      });
+
+      if (this.activeNoteFile) {
+        const pinBtn = ctxLeft.createEl("button", {
+          cls: `pb-icon-btn pb-pin-btn ${this.isPinned ? "is-pinned" : ""}`,
+          attr: {
+            "aria-label": this.isPinned ? "Unpin note" : "Pin this note",
+            title: this.isPinned
+              ? "Pinned — click to follow active note again"
+              : "Pin this note while browsing other notes",
+          },
+        });
+        setIcon(pinBtn, this.isPinned ? "pin" : "pin-off");
+        pinBtn.addEventListener("click", () => {
+          this.isPinned = !this.isPinned;
+          if (!this.isPinned) {
+            this.syncActiveFileFromWorkspace();
+          }
+          this.render();
+        });
+      }
+    } else if (this.mode === "shelf") {
+      const shelves = this.store.getAllShelves();
+      if (this.selectedShelf && !shelves.includes(this.selectedShelf)) {
+        shelves.push(this.selectedShelf);
+      }
+      if (!this.selectedShelf && shelves.length > 0) {
+        this.selectedShelf = shelves[0];
+      }
+
+      if (shelves.length > 0) {
+        const select = ctxLeft.createEl("select", { cls: "pb-shelf-select dropdown" });
+        for (const s of shelves) {
+          const opt = select.createEl("option", { value: s, text: s });
+          if (s === this.selectedShelf) opt.selected = true;
+        }
+        select.addEventListener("change", () => {
+          this.selectedShelf = select.value;
+          this.render();
+        });
+      } else {
+        ctxLeft.createSpan({ cls: "pb-context-label", text: "No shelves yet" });
+      }
+
+      const addShelfBtn = ctxLeft.createEl("button", {
+        cls: "pb-icon-btn",
+        attr: { "aria-label": "New project shelf", title: "New project shelf" },
+      });
+      setIcon(addShelfBtn, "folder-plus");
+      addShelfBtn.addEventListener("click", () => {
+        new NewShelfModal(this.app, async (name) => {
+          await this.onAddSavedShelf(name);
+          this.selectedShelf = name;
+          this.mode = "shelf";
+          this.render();
+        }).open();
+      });
+    } else if (this.mode === "inbox") {
+      ctxLeft.createSpan({ cls: "pb-context-label", text: "Unassigned fragments" });
+    } else {
+      ctxLeft.createSpan({ cls: "pb-context-label", text: "Timeline · All fragments" });
+    }
+
+    // Right-hand quick action buttons
+    const actions = ctxRow.createDiv({ cls: "pb-context-actions" });
+
+    if (this.mode === "note" && this.activeNoteFile) {
+      const marginBtn = actions.createEl("button", {
+        cls: "pb-icon-btn",
+        attr: {
+          "aria-label": "Add margin note to current block",
+          title: "Add margin note anchored to cursor block",
+        },
+      });
+      setIcon(marginBtn, "pilcrow");
+      marginBtn.addEventListener("click", async () => {
+        const mdView = getPreferredMarkdownView(
+          this.app,
+          this.activeNoteFile?.path
+        );
+        if (!mdView || !mdView.file) {
+          new Notice("Open the note in an editor to anchor a margin note.");
+          return;
+        }
+        const anchored = anchorCurrentEditorBlock(
+          mdView.editor,
+          mdView.file,
+          this.store
+        );
+        if (!anchored) {
+          new Notice("Place cursor on a paragraph or heading first.");
+          return;
+        }
+        const frag = await this.store.createFragment({
+          body: "",
+          targets: [anchored.targetLink],
+          titleHint: anchored.snippet,
+        });
+        await this.focusAndEditFragment(frag.path, mdView.file);
+      });
+    }
+
+    const newBtn = actions.createEl("button", {
+      cls: "pb-icon-btn",
+      attr: { "aria-label": "New card", title: "New blank card" },
+    });
+    setIcon(newBtn, "plus");
+    newBtn.addEventListener("click", async () => {
+      const ctx = this.getCaptureContext();
+      const frag = await this.store.createFragment({
+        body: "",
+        targets: ctx.targets,
+        shelves: ctx.shelves,
+      });
+      this.editingFragmentPath = frag.path;
+      this.render();
+      this.scrollCardIntoView(frag.path);
+    });
+
+    const pasteBtn = actions.createEl("button", {
+      cls: "pb-icon-btn",
+      attr: {
+        "aria-label": "Paste from clipboard",
+        title: "Paste clipboard to current shelf (or focus pane and press Cmd/Ctrl+V)",
+      },
+    });
+    setIcon(pasteBtn, "clipboard-paste");
+    pasteBtn.addEventListener("click", () => {
+      void this.pasteFromSystemClipboard();
+    });
+
+    const searchBtn = actions.createEl("button", {
+      cls: `pb-icon-btn ${this.showSearch ? "is-active" : ""}`,
+      attr: { "aria-label": "Filter", title: "Filter fragments" },
+    });
+    setIcon(searchBtn, "search");
+    searchBtn.addEventListener("click", () => {
+      this.showSearch = !this.showSearch;
+      this.searchBarEl.toggleClass("is-hidden", !this.showSearch);
+      if (this.showSearch) {
+        this.searchInputEl.focus();
+      } else {
+        this.searchQuery = "";
+        this.searchInputEl.value = "";
+        this.renderListOnly();
+      }
+      this.renderHeader();
+    });
+  }
+
+  private renderListOnly(): void {
+    this.listEl.empty();
+
+    const query = this.searchQuery.trim().toLowerCase();
+    const matchesQuery = (frag: FragmentRecord): boolean => {
+      if (!query) return true;
+      return (
+        frag.body.toLowerCase().includes(query) ||
+        frag.meta.source.toLowerCase().includes(query) ||
+        frag.meta.source_url.toLowerCase().includes(query) ||
+        frag.meta.source_context.toLowerCase().includes(query) ||
+        frag.meta.targets.some((t) => t.toLowerCase().includes(query)) ||
+        frag.meta.shelves.some((s) => s.toLowerCase().includes(query))
+      );
+    };
+
+    const baseCallbacks: FragmentCardCallbacks = {
+      app: this.app,
+      store: this.store,
+      component: this,
+      getSettings: this.getSettings,
+      getPreferredNoteFile: () => this.activeNoteFile,
+      onAddSavedShelf: this.onAddSavedShelf,
+      onNavigateToShelf: (shelfName) => {
+        this.mode = "shelf";
+        this.selectedShelf = shelfName;
+        this.render();
+      },
+    };
+
+    if (this.mode === "note") {
+      this.renderNoteMode(matchesQuery, baseCallbacks);
+    } else if (this.mode === "inbox") {
+      const { open, done } = this.store.getInboxFragments();
+      this.renderFlatCollection(
+        open.filter(matchesQuery),
+        done.filter(matchesQuery),
+        "Inbox is empty",
+        "Paste (Cmd/Ctrl+V) or drop quotes, images, and ideas here when you don't know which note they belong to yet.",
+        false,
+        baseCallbacks
+      );
+    } else if (this.mode === "shelf") {
+      if (!this.selectedShelf) {
+        this.renderEmptyState(
+          "Create a project shelf",
+          "Project shelves let you gather fragments across multiple essays or topics without tying them to a single note."
+        );
+        return;
+      }
+      const { open, done } = this.store.getFragmentsForShelf(this.selectedShelf);
+      this.renderFlatCollection(
+        open.filter(matchesQuery),
+        done.filter(matchesQuery),
+        `“${this.selectedShelf}” is empty`,
+        "Paste, drag & drop, or click + to add fragments to this project shelf.",
+        true,
+        baseCallbacks
+      );
+    } else {
+      // Timeline ("All") mode
+      const all = this.store.getAllFragments().filter(matchesQuery);
+      const open = all.filter((f) => f.meta.status !== "done");
+      const done = all.filter((f) => f.meta.status === "done");
+      this.renderFlatCollection(
+        open,
+        done,
+        "No fragments yet",
+        "Every quote, painting, idea, and margin comment you collect lives as a Markdown file in your Pasteboard folder.",
+        true,
+        baseCallbacks,
+        false
+      );
+    }
+  }
+
+  private renderNoteMode(
+    matchesQuery: (f: FragmentRecord) => boolean,
+    baseCallbacks: FragmentCardCallbacks
+  ): void {
+    if (!this.activeNoteFile) {
+      this.renderEmptyState(
+        "Open a note",
+        "Pasteboard follows your active note automatically, just like Local Graph."
+      );
+      return;
+    }
+
+    const group = this.store.getFragmentsForNote(this.activeNoteFile);
+    const marginOpen = group.marginOpen.filter((e) => matchesQuery(e.fragment));
+    const pasteboardOpen = group.pasteboardOpen.filter((e) =>
+      matchesQuery(e.fragment)
+    );
+    const done = group.done.filter((e) => matchesQuery(e.fragment));
+
+    if (
+      marginOpen.length === 0 &&
+      pasteboardOpen.length === 0 &&
+      done.length === 0
+    ) {
+      this.renderEmptyState(
+        `Pasteboard for ${this.activeNoteFile.basename}`,
+        "Paste (Cmd/Ctrl+V) or drag quotes, paintings, links, and notes here — or use “Add margin note” on a paragraph to anchor comments to a specific block."
+      );
+      return;
+    }
+
+    // Section 1: Margin (block/heading anchored cards, in document order)
+    if (marginOpen.length > 0) {
+      const sec = this.listEl.createDiv({ cls: "pb-section" });
+      const title = sec.createDiv({ cls: "pb-section-header" });
+      title.createSpan({ text: "Margin" });
+      title.createSpan({ cls: "pb-section-count", text: String(marginOpen.length) });
+
+      for (const entry of marginOpen) {
+        const isNearby =
+          this.getSettings().highlightNearbyMarginCards &&
+          this.activeEditorFilePath === this.activeNoteFile.path &&
+          this.activeEditorLine !== null &&
+          entry.anchor.line !== null &&
+          Math.abs(entry.anchor.line - this.activeEditorLine) <= 3;
+
+        renderFragmentCard(
+          sec,
+          {
+            fragment: entry.fragment,
+            anchor: entry.anchor,
+            isEditing: this.editingFragmentPath === entry.fragment.path,
+            isNearby,
+            isHighlighted: this.highlightedFragmentPath === entry.fragment.path,
+            allowReorder: false,
+            showContextBadges: false,
+            onRequestEdit: (p) => {
+              this.editingFragmentPath = p;
+              this.renderListOnly();
+            },
+          },
+          baseCallbacks
+        );
+      }
+    }
+
+    // Section 2: Pasteboard (whole-note cards, drag-reorderable)
+    if (pasteboardOpen.length > 0) {
+      const sec = this.listEl.createDiv({ cls: "pb-section" });
+      if (marginOpen.length > 0) {
+        const title = sec.createDiv({ cls: "pb-section-header" });
+        title.createSpan({ text: "Pasteboard" });
+        title.createSpan({
+          cls: "pb-section-count",
+          text: String(pasteboardOpen.length),
+        });
+      }
+
+      const reorderCb: FragmentCardCallbacks = {
+        ...baseCallbacks,
+        onReorderDrop: async (draggedPath, targetPath) => {
+          const paths = pasteboardOpen.map((e) => e.fragment.path);
+          const next = moveInArray(paths, draggedPath, targetPath);
+          if (next) await this.store.reorderFragments(next);
+        },
+      };
+
+      for (const entry of pasteboardOpen) {
+        renderFragmentCard(
+          sec,
+          {
+            fragment: entry.fragment,
+            anchor: entry.anchor.isBroken ? entry.anchor : undefined,
+            isEditing: this.editingFragmentPath === entry.fragment.path,
+            isHighlighted: this.highlightedFragmentPath === entry.fragment.path,
+            allowReorder: true,
+            showContextBadges: false,
+            onRequestEdit: (p) => {
+              this.editingFragmentPath = p;
+              this.renderListOnly();
+            },
+          },
+          reorderCb
+        );
+      }
+    }
+
+    // Section 3: Collapsible Checked-Off Drawer
+    if (done.length > 0) {
+      this.renderDoneDrawer(done, false, baseCallbacks);
+    }
+  }
+
+  private renderFlatCollection(
+    open: FragmentRecord[],
+    done: FragmentRecord[],
+    emptyTitle: string,
+    emptyDesc: string,
+    showContextBadges: boolean,
+    baseCallbacks: FragmentCardCallbacks,
+    allowReorder = true
+  ): void {
+    if (open.length === 0 && done.length === 0) {
+      this.renderEmptyState(emptyTitle, emptyDesc);
+      return;
+    }
+
+    const reorderCb: FragmentCardCallbacks = allowReorder
+      ? {
+          ...baseCallbacks,
+          onReorderDrop: async (draggedPath, targetPath) => {
+            const paths = open.map((f) => f.path);
+            const next = moveInArray(paths, draggedPath, targetPath);
+            if (next) await this.store.reorderFragments(next);
+          },
+        }
+      : baseCallbacks;
+
+    if (open.length > 0) {
+      const sec = this.listEl.createDiv({ cls: "pb-section" });
+      for (const frag of open) {
+        renderFragmentCard(
+          sec,
+          {
+            fragment: frag,
+            isEditing: this.editingFragmentPath === frag.path,
+            isHighlighted: this.highlightedFragmentPath === frag.path,
+            allowReorder,
+            showContextBadges,
+            onRequestEdit: (p) => {
+              this.editingFragmentPath = p;
+              this.renderListOnly();
+            },
+          },
+          reorderCb
+        );
+      }
+    }
+
+    if (done.length > 0) {
+      const entries: NoteFragmentEntry[] = done.map((fragment) => ({
+        fragment,
+        anchor: {
+          rawTarget: "",
+          parsed: {
+            raw: "",
+            linkpath: "",
+            subpath: "",
+            blockId: null,
+            heading: null,
+            alias: null,
+          },
+          kind: "note",
+          line: null,
+          isBroken: false,
+          previewText: "",
+        },
+      }));
+      this.renderDoneDrawer(entries, showContextBadges, baseCallbacks);
+    }
+  }
+
+  private renderDoneDrawer(
+    doneEntries: NoteFragmentEntry[],
+    showContextBadges: boolean,
+    baseCallbacks: FragmentCardCallbacks
+  ): void {
+    const drawer = this.listEl.createDiv({ cls: "pb-done-drawer" });
+    const toggle = drawer.createEl("button", { cls: "pb-done-toggle" });
+    const chev = toggle.createSpan({ cls: "pb-done-chevron" });
+    setIcon(chev, this.showDone ? "chevron-down" : "chevron-right");
+    toggle.createSpan({ text: `Checked off (${doneEntries.length})` });
+
+    toggle.addEventListener("click", () => {
+      this.showDone = !this.showDone;
+      this.renderListOnly();
+    });
+
+    if (this.showDone) {
+      const list = drawer.createDiv({ cls: "pb-done-list" });
+      for (const entry of doneEntries) {
+        renderFragmentCard(
+          list,
+          {
+            fragment: entry.fragment,
+            anchor: entry.anchor.kind !== "note" ? entry.anchor : undefined,
+            isEditing: this.editingFragmentPath === entry.fragment.path,
+            allowReorder: false,
+            showContextBadges,
+            onRequestEdit: (p) => {
+              this.editingFragmentPath = p;
+              this.renderListOnly();
+            },
+          },
+          baseCallbacks
+        );
+      }
+    }
+  }
+
+  private renderEmptyState(title: string, desc: string): void {
+    const empty = this.listEl.createDiv({ cls: "pb-empty-state" });
+    const icon = empty.createDiv({ cls: "pb-empty-icon" });
+    setIcon(icon, "clipboard-paste");
+    empty.createDiv({ cls: "pb-empty-title", text: title });
+    empty.createDiv({ cls: "pb-empty-desc", text: desc });
+  }
+}
+
+function moveInArray(
+  items: string[],
+  dragged: string,
+  target: string
+): string[] | null {
+  const fromIdx = items.indexOf(dragged);
+  const toIdx = items.indexOf(target);
+  if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return null;
+  const copy = items.slice();
+  const [item] = copy.splice(fromIdx, 1);
+  copy.splice(toIdx, 0, item);
+  return copy;
+}
