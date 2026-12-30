@@ -44,6 +44,13 @@ export default class PasteboardPlugin extends Plugin {
             renameSavedShelf: async (oldName, newName) =>
               this.renameSavedShelf(oldName, newName),
             deleteSavedShelf: async (name) => this.deleteSavedShelf(name),
+            addNoteShelf: async (notePath) => this.addNoteShelf(notePath),
+            removeNoteShelf: async (notePath) => this.removeNoteShelf(notePath),
+            setPinnedNote: async (notePath) => this.setPinnedNote(notePath),
+          },
+          async (sortOrder) => {
+            this.settings.sortOrder = sortOrder;
+            await this.saveSettings();
           }
         )
     );
@@ -153,11 +160,13 @@ export default class PasteboardPlugin extends Plugin {
     this.registerEvent(
       this.app.vault.on("delete", (file) => {
         this.store.handleDelete(file);
+        void this.handleVaultFileDeleted(file.path);
       })
     );
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => {
         void this.store.handleRename(file, oldPath);
+        void this.handleVaultFileRenamed(file, oldPath);
       })
     );
     this.registerEvent(
@@ -235,6 +244,80 @@ export default class PasteboardPlugin extends Plugin {
         ? `Deleted shelf “${name}” (removed from ${count} fragment${count === 1 ? "" : "s"})`
         : `Deleted shelf “${name}”`
     );
+  }
+
+  async addNoteShelf(notePath: string): Promise<void> {
+    const clean = notePath.trim();
+    if (!clean) return;
+    if (!Array.isArray(this.settings.savedNoteShelves)) {
+      this.settings.savedNoteShelves = [];
+    }
+    if (!this.settings.savedNoteShelves.includes(clean)) {
+      this.settings.savedNoteShelves.push(clean);
+      await this.saveSettings();
+    }
+  }
+
+  async removeNoteShelf(notePath: string): Promise<void> {
+    if (!Array.isArray(this.settings.savedNoteShelves)) return;
+    const next = this.settings.savedNoteShelves.filter((p) => p !== notePath);
+    if (next.length !== this.settings.savedNoteShelves.length) {
+      this.settings.savedNoteShelves = next;
+      await this.saveSettings();
+    }
+  }
+
+  async setPinnedNote(notePath: string | null): Promise<void> {
+    this.settings.pinnedNotePath = notePath;
+    await this.saveSettings();
+  }
+
+  private async handleVaultFileRenamed(file: unknown, oldPath: string): Promise<void> {
+    if (!(file instanceof TFile)) return;
+    let changed = false;
+
+    if (this.settings.pinnedNotePath === oldPath) {
+      this.settings.pinnedNotePath = file.path;
+      changed = true;
+    }
+
+    if (Array.isArray(this.settings.savedNoteShelves)) {
+      const idx = this.settings.savedNoteShelves.indexOf(oldPath);
+      if (idx !== -1) {
+        this.settings.savedNoteShelves[idx] = file.path;
+        this.settings.savedNoteShelves = Array.from(
+          new Set(this.settings.savedNoteShelves)
+        );
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      await this.saveSettings();
+      this.getExistingView()?.render();
+    }
+  }
+
+  private async handleVaultFileDeleted(path: string): Promise<void> {
+    let changed = false;
+
+    if (this.settings.pinnedNotePath === path) {
+      this.settings.pinnedNotePath = null;
+      changed = true;
+    }
+
+    if (Array.isArray(this.settings.savedNoteShelves)) {
+      const next = this.settings.savedNoteShelves.filter((p) => p !== path);
+      if (next.length !== this.settings.savedNoteShelves.length) {
+        this.settings.savedNoteShelves = next;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      await this.saveSettings();
+      this.getExistingView()?.render();
+    }
   }
 
   private findMarkdownViewForFile(file: TFile): MarkdownView | null {

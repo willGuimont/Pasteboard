@@ -13,6 +13,7 @@ import type {
   CreateFragmentInput,
   FragmentMetadata,
   FragmentRecord,
+  FragmentSortOrder,
   FragmentStatus,
   ParsedWikilink,
   PasteboardSettings,
@@ -37,6 +38,7 @@ import {
   stripUnusedPasteboardBlockIds,
 } from "../utils/blocks";
 import {
+  compareCreatedTimestamps,
   formatFilenameDatePrefix,
   formatLocalIsoTimestamp,
 } from "../utils/provenance";
@@ -288,12 +290,14 @@ export class FragmentStore {
   }
 
   getAllFragments(): FragmentRecord[] {
+    const sortOrder = this.getSortOrder();
     return Array.from(this.fragments.values()).sort((a, b) =>
-      b.meta.created.localeCompare(a.meta.created)
+      compareCreatedTimestamps(a.meta.created, b.meta.created, sortOrder)
     );
   }
 
   getInboxFragments(): { open: FragmentRecord[]; done: FragmentRecord[] } {
+    const sortOrder = this.getSortOrder();
     const open: FragmentRecord[] = [];
     const done: FragmentRecord[] = [];
     for (const frag of this.fragments.values()) {
@@ -302,14 +306,17 @@ export class FragmentStore {
         else open.push(frag);
       }
     }
-    open.sort(compareOrderThenCreated);
-    done.sort((a, b) => b.meta.created.localeCompare(a.meta.created));
+    open.sort((a, b) => compareFragmentsBySort(a, b, sortOrder));
+    done.sort((a, b) =>
+      compareCreatedTimestamps(a.meta.created, b.meta.created, sortOrder)
+    );
     return { open, done };
   }
 
   getFragmentsForShelf(
     shelfName: string
   ): { open: FragmentRecord[]; done: FragmentRecord[] } {
+    const sortOrder = this.getSortOrder();
     const open: FragmentRecord[] = [];
     const done: FragmentRecord[] = [];
     const targetKey = shelfName.trim().toLowerCase();
@@ -323,9 +330,15 @@ export class FragmentStore {
       else open.push(frag);
     }
 
-    open.sort(compareOrderThenCreated);
-    done.sort((a, b) => b.meta.created.localeCompare(a.meta.created));
+    open.sort((a, b) => compareFragmentsBySort(a, b, sortOrder));
+    done.sort((a, b) =>
+      compareCreatedTimestamps(a.meta.created, b.meta.created, sortOrder)
+    );
     return { open, done };
+  }
+
+  private getSortOrder(): FragmentSortOrder {
+    return this.getSettings().sortOrder ?? "oldest";
   }
 
   getAllShelves(): string[] {
@@ -611,6 +624,8 @@ export class FragmentStore {
       }
     }
 
+    const sortOrder = this.getSortOrder();
+
     // Margin cards follow document reading order (top -> bottom, left -> right within a line)
     marginOpen.sort((a, b) => {
       const lineDiff = (a.anchor.line ?? 0) - (b.anchor.line ?? 0);
@@ -618,16 +633,16 @@ export class FragmentStore {
       const chA = a.anchor.inlineRange?.fromCh ?? Number.MAX_SAFE_INTEGER;
       const chB = b.anchor.inlineRange?.fromCh ?? Number.MAX_SAFE_INTEGER;
       if (chA !== chB) return chA - chB;
-      return compareOrderThenCreated(a.fragment, b.fragment);
+      return compareFragmentsBySort(a.fragment, b.fragment, sortOrder);
     });
 
-    // Pasteboard cards follow manual order, then newest first
+    // Pasteboard cards follow manual order (most recent first) or chronological order
     pasteboardOpen.sort((a, b) =>
-      compareOrderThenCreated(a.fragment, b.fragment)
+      compareFragmentsBySort(a.fragment, b.fragment, sortOrder)
     );
 
     done.sort((a, b) =>
-      b.fragment.meta.created.localeCompare(a.fragment.meta.created)
+      compareCreatedTimestamps(a.fragment.meta.created, b.fragment.meta.created, sortOrder)
     );
 
     return { marginOpen, pasteboardOpen, done };
@@ -1212,6 +1227,17 @@ export class FragmentStore {
     if (parsed.blockId) return `${base} · ^${parsed.blockId}`;
     return base;
   }
+}
+
+function compareFragmentsBySort(
+  a: FragmentRecord,
+  b: FragmentRecord,
+  sortOrder: FragmentSortOrder
+): number {
+  if (sortOrder === "oldest") {
+    return compareCreatedTimestamps(a.meta.created, b.meta.created, "oldest");
+  }
+  return compareOrderThenCreated(a, b);
 }
 
 function compareOrderThenCreated(a: FragmentRecord, b: FragmentRecord): number {

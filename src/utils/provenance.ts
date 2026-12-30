@@ -3,6 +3,8 @@
  * HTML, URLs, and text, plus formatting dates and citations.
  */
 
+import type { FragmentSortOrder } from "../types";
+
 const BARE_URL_RE = /^https?:\/\/[^\s<>"]+$/i;
 const SOURCE_URL_COMMENT_RE = /SourceURL:\s*(https?:\/\/[^\s\r\n]+)/i;
 
@@ -271,6 +273,30 @@ export function getTimeBucket(isoString: string, nowMs = Date.now()): TimeBucket
     return "This Month";
   }
   return "Older";
+}
+
+export function getTimeBucketOrder(sortOrder: FragmentSortOrder): TimeBucket[] {
+  const newestFirst: TimeBucket[] = [
+    "Today",
+    "Yesterday",
+    "This Week",
+    "This Month",
+    "Older",
+  ];
+  return sortOrder === "oldest" ? newestFirst.slice().reverse() : newestFirst;
+}
+
+/**
+ * Compare two ISO timestamp strings according to the chosen fragment sort order.
+ */
+export function compareCreatedTimestamps(
+  a: string,
+  b: string,
+  sortOrder: FragmentSortOrder
+): number {
+  return sortOrder === "oldest"
+    ? a.localeCompare(b)
+    : b.localeCompare(a);
 }
 
 /**

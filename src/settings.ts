@@ -147,6 +147,24 @@ export class PasteboardSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName("Fragment sort order")
+      .setDesc(
+        "Order fragments from most recent to oldest, or chronologically (oldest first). Margin notes anchored in a note stay in document order."
+      )
+      .addDropdown((dd) =>
+        dd
+          .addOption("newest", "Most recent first")
+          .addOption("oldest", "Chronological (oldest first)")
+          .setValue(this.plugin.settings.sortOrder ?? "oldest")
+          .onChange(async (value) => {
+            this.plugin.settings.sortOrder =
+              value === "oldest" ? "oldest" : "newest";
+            await this.plugin.saveSettings();
+            this.plugin.getExistingView()?.render();
+          })
+      );
+
+    new Setting(containerEl)
       .setName("Expand “Checked off” drawer by default")
       .setDesc(
         "Keep completed fragments visible by default instead of tucked into a collapsed section."

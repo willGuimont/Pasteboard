@@ -10,14 +10,15 @@ import {
 } from "obsidian";
 import type {
   FragmentRecord,
+  FragmentSortOrder,
   PasteboardSettings,
   PasteboardViewMode,
 } from "../types";
 import type { FragmentStore, NoteFragmentEntry } from "../store/fragmentStore";
 import {
-  TimeBucket,
   extractClipFromPayload,
   getTimeBucket,
+  getTimeBucketOrder,
 } from "../utils/provenance";
 import {
   anchorCurrentEditorBlock,
@@ -49,6 +50,9 @@ export interface ShelfActions {
   addSavedShelf: (name: string) => Promise<void>;
   renameSavedShelf: (oldName: string, newName: string) => Promise<void>;
   deleteSavedShelf: (name: string) => Promise<void>;
+  addNoteShelf: (notePath: string) => Promise<void>;
+  removeNoteShelf: (notePath: string) => Promise<void>;
+  setPinnedNote: (notePath: string | null) => Promise<void>;
 }
 
 type TimelineFilter = "all" | "open" | "done" | "margin" | "images" | "links";
@@ -57,11 +61,13 @@ export class PasteboardView extends ItemView {
   private store: FragmentStore;
   private getSettings: () => PasteboardSettings;
   private shelfActions: ShelfActions;
+  private onChangeSortOrder?: (sortOrder: FragmentSortOrder) => Promise<void>;
 
   private mode: PasteboardViewMode = "note";
   private activeNoteFile: TFile | null = null;
   private isPinned = false;
   private selectedShelf = "";
+  private selectedShelfKind: "project" | "note" = "project";
   private searchQuery = "";
   private showSearch = false;
   private showDone = false;
@@ -92,12 +98,14 @@ export class PasteboardView extends ItemView {
     leaf: WorkspaceLeaf,
     store: FragmentStore,
     getSettings: () => PasteboardSettings,
-    shelfActions: ShelfActions
+    shelfActions: ShelfActions,
+    onChangeSortOrder?: (sortOrder: FragmentSortOrder) => Promise<void>
   ) {
     super(leaf);
     this.store = store;
     this.getSettings = getSettings;
     this.shelfActions = shelfActions;
+    this.onChangeSortOrder = onChangeSortOrder;
     this.showDone = getSettings().defaultExpandDone;
   }
 
@@ -185,11 +193,22 @@ export class PasteboardView extends ItemView {
       };
     }
     if (this.mode === "shelf" && this.selectedShelf) {
-      return {
-        targets: [],
-        shelves: [this.selectedShelf],
-        label: this.selectedShelf,
-      };
+      if (this.selectedShelfKind === "note") {
+        const noteFile = this.getSelectedNoteShelfFile();
+        if (noteFile) {
+          return {
+            targets: [this.store.makeWikilinkToFile(noteFile)],
+            shelves: [],
+            label: noteFile.basename,
+          };
+        }
+      } else {
+        return {
+          targets: [],
+          shelves: [this.selectedShelf],
+          label: this.selectedShelf,
+        };
+      }
     }
     return {
       targets: [],
@@ -347,9 +366,59 @@ export class PasteboardView extends ItemView {
     });
   }
 
+  private getSavedNoteShelfFiles(): TFile[] {
+    const paths = this.getSettings().savedNoteShelves ?? [];
+    const files: TFile[] = [];
+    for (const p of paths) {
+      const f = this.app.vault.getAbstractFileByPath(p);
+      if (f instanceof TFile && !this.store.isFragmentFile(f)) {
+        files.push(f);
+      }
+    }
+    return files.sort((a, b) => a.basename.localeCompare(b.basename));
+  }
+
+  private getSelectedNoteShelfFile(): TFile | null {
+    if (this.selectedShelfKind !== "note" || !this.selectedShelf) return null;
+    const f = this.app.vault.getAbstractFileByPath(this.selectedShelf);
+    return f instanceof TFile ? f : null;
+  }
+
+  private ensureValidSelectedShelf(): void {
+    const projectShelves = this.store.getAllShelves();
+    const noteShelves = this.getSavedNoteShelfFiles();
+
+    if (this.selectedShelfKind === "note") {
+      if (noteShelves.some((f) => f.path === this.selectedShelf)) return;
+    } else if (
+      this.selectedShelf &&
+      projectShelves.includes(this.selectedShelf)
+    ) {
+      return;
+    }
+
+    if (projectShelves.length > 0) {
+      this.selectedShelfKind = "project";
+      this.selectedShelf = projectShelves[0];
+    } else if (noteShelves.length > 0) {
+      this.selectedShelfKind = "note";
+      this.selectedShelf = noteShelves[0].path;
+    } else {
+      this.selectedShelfKind = "project";
+      this.selectedShelf = "";
+    }
+  }
+
   private syncActiveFileFromWorkspace(): void {
-    if (this.isPinned && this.activeNoteFile) {
-      // Ensure pinned file still exists
+    const savedPinnedPath = this.getSettings().pinnedNotePath;
+    if (savedPinnedPath) {
+      const pinnedFile = this.app.vault.getAbstractFileByPath(savedPinnedPath);
+      if (pinnedFile instanceof TFile) {
+        this.isPinned = true;
+        this.activeNoteFile = pinnedFile;
+        return;
+      }
+    } else if (this.isPinned && this.activeNoteFile) {
       const stillExists = this.app.vault.getAbstractFileByPath(
         this.activeNoteFile.path
       );
@@ -823,9 +892,14 @@ export class PasteboardView extends ItemView {
       }
       btn.addEventListener("click", () => {
         this.mode = tab.id;
-        if (this.mode === "shelf" && !this.selectedShelf) {
-          const shelves = this.store.getAllShelves();
-          this.selectedShelf = shelves[0] ?? "";
+        if (this.mode === "shelf") {
+          this.ensureValidSelectedShelf();
+          const noteShelf = this.getSelectedNoteShelfFile();
+          if (noteShelf) {
+            void this.store.warmNoteLines(noteShelf).then(() => {
+              if (this.mode === "shelf") this.render();
+            });
+          }
         }
         this.render();
       });
@@ -846,8 +920,9 @@ export class PasteboardView extends ItemView {
           this.app,
           this.store,
           "Show pasteboard for note…",
-          (file) => {
+          async (file) => {
             this.isPinned = true;
+            await this.shelfActions.setPinnedNote(file.path);
             this.setActiveNoteFile(file);
             this.render();
           }
@@ -860,36 +935,95 @@ export class PasteboardView extends ItemView {
           attr: {
             "aria-label": this.isPinned ? "Unpin note" : "Pin this note",
             title: this.isPinned
-              ? "Pinned — click to follow active note again"
+              ? "Pinned (saved) — click to follow active note again"
               : "Pin this note while browsing other notes",
           },
         });
         setIcon(pinBtn, this.isPinned ? "pin" : "pin-off");
-        pinBtn.addEventListener("click", () => {
+        pinBtn.addEventListener("click", async () => {
           this.isPinned = !this.isPinned;
-          if (!this.isPinned) {
+          if (this.isPinned && this.activeNoteFile) {
+            await this.shelfActions.setPinnedNote(this.activeNoteFile.path);
+          } else {
+            await this.shelfActions.setPinnedNote(null);
             this.syncActiveFileFromWorkspace();
           }
           this.render();
         });
       }
     } else if (this.mode === "shelf") {
-      const shelves = this.store.getAllShelves();
-      if (this.selectedShelf && !shelves.includes(this.selectedShelf)) {
-        shelves.push(this.selectedShelf);
-      }
-      if (!this.selectedShelf && shelves.length > 0) {
-        this.selectedShelf = shelves[0];
-      }
+      this.ensureValidSelectedShelf();
+      const projectShelves = this.store.getAllShelves();
+      const noteShelves = this.getSavedNoteShelfFiles();
 
-      if (shelves.length > 0) {
+      if (projectShelves.length > 0 || noteShelves.length > 0) {
         const select = ctxLeft.createEl("select", { cls: "pb-shelf-select dropdown" });
-        for (const s of shelves) {
-          const opt = select.createEl("option", { value: s, text: s });
-          if (s === this.selectedShelf) opt.selected = true;
+
+        if (projectShelves.length > 0 && noteShelves.length > 0) {
+          const projGroup = select.createEl("optgroup", {
+            attr: { label: "Project shelves" },
+          });
+          for (const s of projectShelves) {
+            const opt = projGroup.createEl("option", {
+              value: `project:${s}`,
+              text: s,
+            });
+            if (this.selectedShelfKind === "project" && s === this.selectedShelf) {
+              opt.selected = true;
+            }
+          }
+
+          const noteGroup = select.createEl("optgroup", {
+            attr: { label: "Note shelves" },
+          });
+          for (const f of noteShelves) {
+            const opt = noteGroup.createEl("option", {
+              value: `note:${f.path}`,
+              text: f.basename,
+            });
+            if (this.selectedShelfKind === "note" && f.path === this.selectedShelf) {
+              opt.selected = true;
+            }
+          }
+        } else if (projectShelves.length > 0) {
+          for (const s of projectShelves) {
+            const opt = select.createEl("option", {
+              value: `project:${s}`,
+              text: s,
+            });
+            if (this.selectedShelfKind === "project" && s === this.selectedShelf) {
+              opt.selected = true;
+            }
+          }
+        } else {
+          for (const f of noteShelves) {
+            const opt = select.createEl("option", {
+              value: `note:${f.path}`,
+              text: f.basename,
+            });
+            if (this.selectedShelfKind === "note" && f.path === this.selectedShelf) {
+              opt.selected = true;
+            }
+          }
         }
+
         select.addEventListener("change", () => {
-          this.selectedShelf = select.value;
+          const raw = select.value;
+          if (raw.startsWith("note:")) {
+            this.selectedShelfKind = "note";
+            this.selectedShelf = raw.slice("note:".length);
+            const noteFile = this.getSelectedNoteShelfFile();
+            if (noteFile) {
+              void this.store.warmNoteLines(noteFile).then(() => {
+                if (this.mode === "shelf") this.render();
+              });
+            }
+          } else {
+            this.selectedShelfKind = "project";
+            this.selectedShelf = raw.startsWith("project:")
+              ? raw.slice("project:".length)
+              : raw;
+          }
           this.render();
         });
       } else {
@@ -904,13 +1038,38 @@ export class PasteboardView extends ItemView {
       addShelfBtn.addEventListener("click", () => {
         new NewShelfModal(this.app, async (name) => {
           await this.shelfActions.addSavedShelf(name);
+          this.selectedShelfKind = "project";
           this.selectedShelf = name;
           this.mode = "shelf";
           this.render();
         }).open();
       });
 
-      if (this.selectedShelf) {
+      const addNoteShelfBtn = ctxLeft.createEl("button", {
+        cls: "pb-icon-btn",
+        attr: {
+          "aria-label": "Add note shelf",
+          title: "Add a note to your Shelves menu",
+        },
+      });
+      setIcon(addNoteShelfBtn, "file-plus");
+      addNoteShelfBtn.addEventListener("click", () => {
+        new NoteSuggestModal(
+          this.app,
+          this.store,
+          "Add note to Shelves menu…",
+          async (file) => {
+            await this.shelfActions.addNoteShelf(file.path);
+            this.selectedShelfKind = "note";
+            this.selectedShelf = file.path;
+            this.mode = "shelf";
+            await this.store.warmNoteLines(file);
+            this.render();
+          }
+        ).open();
+      });
+
+      if (this.selectedShelf && this.selectedShelfKind === "project") {
         const renameShelfBtn = ctxLeft.createEl("button", {
           cls: "pb-icon-btn",
           attr: { "aria-label": "Rename shelf", title: "Rename this shelf" },
@@ -939,12 +1098,42 @@ export class PasteboardView extends ItemView {
             open.length + done.length,
             async () => {
               await this.shelfActions.deleteSavedShelf(name);
-              const remaining = this.store.getAllShelves();
-              this.selectedShelf = remaining[0] ?? "";
+              this.selectedShelf = "";
+              this.ensureValidSelectedShelf();
               this.render();
             }
           ).open();
         });
+      } else if (this.selectedShelf && this.selectedShelfKind === "note") {
+        const noteFile = this.getSelectedNoteShelfFile();
+        if (noteFile) {
+          const openNoteBtn = ctxLeft.createEl("button", {
+            cls: "pb-icon-btn",
+            attr: {
+              "aria-label": "Open note",
+              title: `Open ${noteFile.basename}`,
+            },
+          });
+          setIcon(openNoteBtn, "external-link");
+          openNoteBtn.addEventListener("click", () => {
+            void this.app.workspace.getLeaf(false).openFile(noteFile);
+          });
+
+          const removeNoteShelfBtn = ctxLeft.createEl("button", {
+            cls: "pb-icon-btn pb-delete-btn",
+            attr: {
+              "aria-label": "Remove note shelf",
+              title: "Remove this note from Shelves menu (keeps the note and its fragments)",
+            },
+          });
+          setIcon(removeNoteShelfBtn, "trash-2");
+          removeNoteShelfBtn.addEventListener("click", async () => {
+            await this.shelfActions.removeNoteShelf(noteFile.path);
+            this.selectedShelf = "";
+            this.ensureValidSelectedShelf();
+            this.render();
+          });
+        }
       }
     } else if (this.mode === "inbox") {
       ctxLeft.createSpan({ cls: "pb-context-label", text: "Unassigned fragments" });
@@ -1048,6 +1237,28 @@ export class PasteboardView extends ItemView {
       void this.pasteFromSystemClipboard();
     });
 
+    const currentSort: FragmentSortOrder = this.getSettings().sortOrder ?? "oldest";
+    const isChronological = currentSort === "oldest";
+    const sortBtn = actions.createEl("button", {
+      cls: `pb-icon-btn ${!isChronological ? "is-active" : ""}`,
+      attr: {
+        "aria-label": isChronological
+          ? "Sort: Chronological (oldest first)"
+          : "Sort: Most recent first",
+        title: isChronological
+          ? "Sorted: Chronological / oldest first (click for most recent first)"
+          : "Sorted: Most recent first (click for chronological)",
+      },
+    });
+    setIcon(sortBtn, isChronological ? "sort-asc" : "sort-desc");
+    sortBtn.addEventListener("click", async () => {
+      const next: FragmentSortOrder = isChronological ? "newest" : "oldest";
+      if (this.onChangeSortOrder) {
+        await this.onChangeSortOrder(next);
+      }
+      this.render();
+    });
+
     const searchBtn = actions.createEl("button", {
       cls: `pb-icon-btn ${this.showSearch ? "is-active" : ""}`,
       attr: { "aria-label": "Filter", title: "Filter fragments" },
@@ -1111,12 +1322,18 @@ export class PasteboardView extends ItemView {
       store: this.store,
       component: this.renderComponent,
       getSettings: this.getSettings,
-      getPreferredNoteFile: () => this.activeNoteFile,
+      getPreferredNoteFile: () =>
+        this.mode === "shelf" && this.selectedShelfKind === "note"
+          ? this.getSelectedNoteShelfFile() ?? this.activeNoteFile
+          : this.activeNoteFile,
       getDeleteContext: () => {
         if (this.mode === "note") {
           return { currentNoteFile: this.activeNoteFile };
         }
         if (this.mode === "shelf") {
+          if (this.selectedShelfKind === "note") {
+            return { currentNoteFile: this.getSelectedNoteShelfFile() };
+          }
           return { currentShelf: this.selectedShelf || null };
         }
         return {};
@@ -1124,10 +1341,13 @@ export class PasteboardView extends ItemView {
       onAddSavedShelf: this.shelfActions.addSavedShelf,
       onNavigateToShelf: (shelfName) => {
         this.mode = "shelf";
+        this.selectedShelfKind = "project";
         this.selectedShelf = shelfName;
         this.render();
       },
     };
+
+    const allowReorder = (this.getSettings().sortOrder ?? "oldest") === "newest";
 
     if (this.mode === "note") {
       this.renderNoteMode(matchesQuery, baseCallbacks);
@@ -1139,14 +1359,28 @@ export class PasteboardView extends ItemView {
         "Inbox is empty",
         "Paste (Cmd/Ctrl+V) or drop quotes, images, and ideas here when you don't know which note they belong to yet.",
         false,
-        baseCallbacks
+        baseCallbacks,
+        allowReorder
       );
     } else if (this.mode === "shelf") {
+      this.ensureValidSelectedShelf();
       if (!this.selectedShelf) {
         this.renderEmptyState(
-          "Create a project shelf",
-          "Project shelves let you gather fragments across multiple essays or topics without tying them to a single note."
+          "Create a shelf",
+          "Add project shelves to gather fragments across topics, or add note shelves to quickly access any note's pasteboard."
         );
+        return;
+      }
+      if (this.selectedShelfKind === "note") {
+        const noteFile = this.getSelectedNoteShelfFile();
+        if (!noteFile) {
+          this.renderEmptyState(
+            "Note not found",
+            "This note shelf could not be found in your vault."
+          );
+          return;
+        }
+        this.renderNoteFile(noteFile, matchesQuery, baseCallbacks);
         return;
       }
       const { open, done } = this.store.getFragmentsForShelf(this.selectedShelf);
@@ -1156,7 +1390,8 @@ export class PasteboardView extends ItemView {
         `“${this.selectedShelf}” is empty`,
         "Paste, drag & drop, or click + to add fragments to this project shelf.",
         true,
-        baseCallbacks
+        baseCallbacks,
+        allowReorder
       );
     } else {
       // Episodic Timeline ("All") mode with filter chips & time buckets
@@ -1176,7 +1411,15 @@ export class PasteboardView extends ItemView {
       return;
     }
 
-    const group = this.store.getFragmentsForNote(this.activeNoteFile);
+    this.renderNoteFile(this.activeNoteFile, matchesQuery, baseCallbacks);
+  }
+
+  private renderNoteFile(
+    noteFile: TFile,
+    matchesQuery: (f: FragmentRecord) => boolean,
+    baseCallbacks: FragmentCardCallbacks
+  ): void {
+    const group = this.store.getFragmentsForNote(noteFile);
     const marginOpen = group.marginOpen.filter((e) => matchesQuery(e.fragment));
     const pasteboardOpen = group.pasteboardOpen.filter((e) =>
       matchesQuery(e.fragment)
@@ -1189,7 +1432,7 @@ export class PasteboardView extends ItemView {
       done.length === 0
     ) {
       this.renderEmptyState(
-        `Pasteboard for ${this.activeNoteFile.basename}`,
+        `Pasteboard for ${noteFile.basename}`,
         "Paste (Cmd/Ctrl+V) or drag quotes, paintings, links, and notes here — or use “Add margin note” on a paragraph to anchor comments to a specific block."
       );
       return;
@@ -1205,7 +1448,7 @@ export class PasteboardView extends ItemView {
       for (const entry of marginOpen) {
         const isNearby =
           this.getSettings().highlightNearbyMarginCards &&
-          this.activeEditorFilePath === this.activeNoteFile.path &&
+          this.activeEditorFilePath === noteFile.path &&
           this.activeEditorLine !== null &&
           entry.anchor.line !== null &&
           Math.abs(entry.anchor.line - this.activeEditorLine) <= 3;
@@ -1243,14 +1486,17 @@ export class PasteboardView extends ItemView {
         });
       }
 
-      const reorderCb: FragmentCardCallbacks = {
-        ...baseCallbacks,
-        onReorderDrop: async (draggedPath, targetPath) => {
-          const paths = pasteboardOpen.map((e) => e.fragment.path);
-          const next = moveInArray(paths, draggedPath, targetPath);
-          if (next) await this.store.reorderFragments(next);
-        },
-      };
+      const allowReorder = (this.getSettings().sortOrder ?? "oldest") === "newest";
+      const reorderCb: FragmentCardCallbacks = allowReorder
+        ? {
+            ...baseCallbacks,
+            onReorderDrop: async (draggedPath, targetPath) => {
+              const paths = pasteboardOpen.map((e) => e.fragment.path);
+              const next = moveInArray(paths, draggedPath, targetPath);
+              if (next) await this.store.reorderFragments(next);
+            },
+          }
+        : baseCallbacks;
 
       for (const entry of pasteboardOpen) {
         renderFragmentCard(
@@ -1261,7 +1507,7 @@ export class PasteboardView extends ItemView {
             isEditing: this.editingFragmentPath === entry.fragment.path,
             isCollapsed: this.collapsedPaths.has(entry.fragment.path),
             isHighlighted: this.highlightedFragmentPath === entry.fragment.path,
-            allowReorder: true,
+            allowReorder,
             showContextBadges: false,
             onRequestEdit: (p) => {
               this.setEditingFragmentPath(p);
@@ -1450,14 +1696,9 @@ export class PasteboardView extends ItemView {
       return;
     }
 
-    const bucketOrder: TimeBucket[] = [
-      "Today",
-      "Yesterday",
-      "This Week",
-      "This Month",
-      "Older",
-    ];
-    const grouped = new Map<TimeBucket, FragmentRecord[]>();
+    const sortOrder = this.getSettings().sortOrder ?? "oldest";
+    const bucketOrder = getTimeBucketOrder(sortOrder);
+    const grouped = new Map<string, FragmentRecord[]>();
     const now = Date.now();
     for (const frag of items) {
       const bucket = getTimeBucket(frag.meta.created, now);

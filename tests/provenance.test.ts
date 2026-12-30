@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   buildCitedInsertion,
+  compareCreatedTimestamps,
   extractClipFromPayload,
   formatRelativeTime,
   getTimeBucket,
+  getTimeBucketOrder,
 } from "../src/utils/provenance";
 
 describe("extractClipFromPayload", () => {
@@ -77,5 +79,42 @@ describe("buildCitedInsertion & formatRelativeTime", () => {
     expect(getTimeBucket("2026-12-23T10:00:00", now)).toBe("This Week");
     expect(getTimeBucket("2026-12-03T10:00:00", now)).toBe("This Month");
     expect(getTimeBucket("2026-10-12T10:00:00", now)).toBe("Older");
+  });
+
+  it("orders timestamps and timeline buckets for newest vs oldest sort", () => {
+    const stamps = [
+      "2026-12-28T09:00:00",
+      "2026-12-25T12:00:00",
+      "2026-12-30T10:00:00",
+    ];
+    expect(
+      [...stamps].sort((a, b) => compareCreatedTimestamps(a, b, "newest"))
+    ).toEqual([
+      "2026-12-30T10:00:00",
+      "2026-12-28T09:00:00",
+      "2026-12-25T12:00:00",
+    ]);
+    expect(
+      [...stamps].sort((a, b) => compareCreatedTimestamps(a, b, "oldest"))
+    ).toEqual([
+      "2026-12-25T12:00:00",
+      "2026-12-28T09:00:00",
+      "2026-12-30T10:00:00",
+    ]);
+
+    expect(getTimeBucketOrder("newest")).toEqual([
+      "Today",
+      "Yesterday",
+      "This Week",
+      "This Month",
+      "Older",
+    ]);
+    expect(getTimeBucketOrder("oldest")).toEqual([
+      "Older",
+      "This Month",
+      "This Week",
+      "Yesterday",
+      "Today",
+    ]);
   });
 });

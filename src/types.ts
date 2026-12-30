@@ -2,6 +2,8 @@ export type FragmentStatus = "open" | "done";
 
 export type PasteboardViewMode = "note" | "inbox" | "shelf" | "all";
 
+export type FragmentSortOrder = "newest" | "oldest";
+
 export type AttachmentStorageMode = "obsidian" | "custom";
 
 export interface PasteboardSettings {
@@ -23,8 +25,14 @@ export interface PasteboardSettings {
   citationTemplate: string;
   /** User-defined project shelves (also auto-discovered from existing fragments) */
   savedShelves: string[];
+  /** Vault paths of notes added to the Shelves menu for quick access */
+  savedNoteShelves: string[];
+  /** Vault path of the pinned note pasteboard, or null to follow active note */
+  pinnedNotePath: string | null;
   /** Show checked-off drawer expanded by default */
   defaultExpandDone: boolean;
+  /** Sort order for fragments: "newest" (most recent first) or "oldest" (chronological) */
+  sortOrder: FragmentSortOrder;
 }
 
 export const DEFAULT_SETTINGS: PasteboardSettings = {
@@ -37,7 +45,10 @@ export const DEFAULT_SETTINGS: PasteboardSettings = {
   highlightNearbyMarginCards: true,
   citationTemplate: " — {{source}}",
   savedShelves: [],
+  savedNoteShelves: [],
+  pinnedNotePath: null,
   defaultExpandDone: false,
+  sortOrder: "oldest",
 };
 
 export interface ParsedWikilink {
